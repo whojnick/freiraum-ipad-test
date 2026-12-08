@@ -1,0 +1,822 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const clone = value => structuredClone(value);
+const fmt = (value,digits=2) => value===null || value===undefined ? 'offen' : Number(value).toLocaleString('de-AT',{maximumFractionDigits:digits});
+const date = value => value ? new Date(value).toLocaleString('de-AT',{timeZone:'Europe/Vienna'}) : '';
+const S = {view:'home',order:null,defaults:null,customers:[],orders:[],categories:[],draft:null,formDirty:false,orderDirty:false,busy:false,page:0,edit:null};
+let toastTimer;
+function toast(message,error=false) { $('toast').textContent=message; $('toast').hidden=false; $('toast').style.background=error?'#823b2e':'#203b48'; clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('toast').hidden=true,error?12000:5000); }
+const api=localRequest;
+async function run(fn) { if(S.busy)return; S.busy=true; try{await fn();}catch(e){markProblems();toast(e.message,true);const error=$('formerror');if(error){error.textContent=e.message;error.hidden=false;}}finally{S.busy=false;} }
+async function bootstrap() { const b=await api('/api/bootstrap'); S.sources=b.sources;await loadBooks(b.sources.versions);S.defaults=b.settings;S.trash=b.trash;const gone=new Set(b.trash.map(r=>r.id));S.customers=b.customers.filter(c=>!gone.has(c.id));S.orders=b.orders.filter(o=>!gone.has(o.id));S.categories=b.categories;S.dataPath=b.data_path; }
+function field(label,key,value,{keep=false,type='text',options=null,span='',hint=''}={}) {
+  const id='p_'+key.replaceAll('.','_');
+  const keeper=keep?`<label class="keep" title="${esc(label)} für die nächste Position behalten"><input type="checkbox" data-keep="${esc(key)}" aria-label="${esc(label)}: Wert behalten" ${S.order.keep_fields.includes(key)?'checked':''}><span>Wert behalten</span></label>`:'';
+  const control=options?`<select id="${id}" data-p="${esc(key)}">${options.map(o=>`<option value="${esc(o[0])}" ${String(value)===String(o[0])?'selected':''}>${esc(o[1])}</option>`).join('')}</select>`:type==='checkbox'?`<input type="checkbox" id="${id}" data-p="${esc(key)}" ${value?'checked':''}>`:`<input id="${id}" data-p="${esc(key)}" ${key==='fabric.available_length'?'data-original-cm="'+esc(S.draft.fabric.available_length??'')+'"':''} value="${esc(value)}" ${type==='decimal'?'inputmode="decimal"':type==='integer'?'inputmode="numeric"':''} autocomplete="off">`;
+  return `<div class="field ${span} ${type==='checkbox'?'booleanfield':''}"><div class="fieldcaption"><label for="${id}" ${type==='checkbox'?'class="checkline"':''}>${type==='checkbox'?control:''}${esc(label)}</label>${keeper}</div>${type==='checkbox'?'':control}${hint?`<div class="fieldhint">${esc(hint)}</div>`:''}</div>`;
+}
+function get(obj,key){return key.split('.').reduce((v,k)=>v?.[k],obj);}
+function set(obj,key,val){const parts=key.split('.');const last=parts.pop();let o=obj;for(const part of parts)o=o[part];o[last]=val;}
+function defaultDraft(order=S.order){return {area_id:order.default_category==='Polsterungen'||!order.default_category?'@polster':'',work:'Platte',execution:'glatt',billing:order.billing,label:'',remark:'',length:'',width:'',quantity:1,plate_thickness:1,plate_mode:'new',foam_mode:'new',foam_height:'',foam_kind:'',foam_article:'',allowance:'',allow_rotation:true,labor_hours:'',foam_manual:'',plate_manual:'',fabric:{...snapshot(emptyFabric()),mode:'new',provided_ref:'',available_length:''}};}
+
+function carriedDraft(p){if(!p)return defaultDraft();const next=defaultDraft();if(p.fabric.mode==='provided'&&S.order.keep_fields.includes('fabric.mode')&&S.order.keep_fields.includes('fabric.provided_ref')){next.fabric=clone(p.fabric);next.fabric.roll_id=p.fabric.roll_id||p.fabric.id;}if(p.fabric.mode==='provided')next.provided_defaults={width:p.fabric.width,available_length:p.fabric.available_length};for(const key of S.order.keep_fields){if(key==='billing'||(p.fabric.mode!=='provided'&&['fabric.width','fabric.available_length'].includes(key)))continue;if(key==='fabric.id'){if(p.fabric.mode==='new')next.fabric={...snapshot(articleList('fabric').find(f=>f.id===p.fabric.id)||p.fabric),mode:'new',provided_ref:'',available_length:''};}else if(key==='fabric.mode'){next.fabric.mode=p.fabric.mode;if(p.fabric.mode==='provided'){if(!next.fabric.roll_id){next.fabric.id='provided:';next.fabric.name='Bereitgestellter Stoff';}}}else if(get(p,key)!==undefined)set(next,key,clone(get(p,key)));}if(next.fabric.mode==='provided'&&!next.fabric.roll_id){Object.assign(next.fabric,{pattern_status:'unknown',patterned:false,rapport_kett:0,rapport_schuss:0,source:'',provided_ref:next.fabric.provided_ref||''});}if(next.fabric.mode==='new'){const article=articleList('fabric').find(f=>f.id===next.fabric.id);if(article){next.fabric.width=article.width;next.fabric.price_lfm=article.price_lfm;}next.fabric.available_length=null;}return next;}
+function context(){const o=S.order;return `<div class="context"><span>Kunde: <strong>${esc(o.customer?.name||S.customers.find(c=>c.id===o.customer_id)?.name||'noch auswählen')}</strong></span><span>Angebot: <strong>${esc(o.title||'noch benennen')}</strong></span><span>Bearbeitung ${o.processing_status==='completed'?'abgeschlossen':'offen'}</span><span>${esc(o.billing)} · ${esc(o.quote_no||'ohne Angebotsnummer')}</span></div>`;}
+
+function render() {
+  if($('maincontent').classList.contains('calcview')){
+    S.calcExpanded=new Set([...document.querySelectorAll('.calc-fold[open]')].map(d=>d.dataset.section));
+  }
+  const views=[['order',S.view==='order'?'Angebot':'Angebot'],['measure',S.view==='order'?'Aufmaß →':S.view==='measure'?'Aufmaß':'← Aufmaß'],['summary','Zusammenfassung'],['cut','Zuschnitte'],['calc','Kalkulation']];
+  $('nav').innerHTML=['home','bin'].includes(S.view)?'':views.map(([id,label])=>`<button type="button" data-action="nav" data-view="${id}" class="${S.view===id||(S.view==='plates'&&id==='cut')?'active':''}" ${!S.order.id&&id!=='order'?'disabled':''}>${label}</button>`).join('');
+  $('maincontent').innerHTML=({bin:binView,home:homeView,order:orderView,measure:measureView,summary:summaryView,calc:calcView,cut:cutView,plates:platesView}[S.view])();
+  $('footer').textContent=`Offline-Prototyp 03 – Arbeitsstand · Nur Testdaten verwenden · Lokale Speicherung: ${S.dataPath||''}${S.order?.id?' · Gespeicherter Stand '+S.order.revision+' · '+date(S.order.updated):''}`;
+  $('maincontent').className=S.view+'view';const head=$('headcontext');if(head)head.textContent=S.order?((S.order.customer?.name||S.customers.find(c=>c.id===S.order.customer_id)?.name||'Kunde wählen')+' · '+(S.order.title||'Neues Angebot')):'';if(S.view==='measure'){ updateVisibility(); updatePreview();updatePositionControls(); }
+  for(const el of document.querySelectorAll('[data-view="calc"]')){el.disabled=true;el.textContent='Kalkulation · noch offen';}
+  $('settingsbutton').disabled=!['home','bin'].includes(S.view);
+
+}
+function clientRows(){
+ const q=(S.clientQuery||'').toLocaleLowerCase('de');
+ return S.customers.filter(c=>[c.name,c.number].join(' ').toLocaleLowerCase('de').includes(q)).map(c=>`<p><a href="#kunde" data-action="client-link" data-id="${esc(c.id)}">${esc(c.name)}</a> ${binButton('customer',c.id,c.name)}</p>`).join('')||'<p>Keine passenden Kunden.</p>';
+}
+function legacyOptions(current,old){
+ return [[current,current],...(old&&old!==current?[[old,old+' · Altstand']]:[])];
+}
+function presence(label,key,mode){
+ const id='p_'+key.replaceAll('.','_');
+ return `<div><label for="${id}"><input id="${id}" data-p="${key}" data-present="${mode}" type="checkbox" ${get(S.draft,key)===mode?'checked':''}> ${label}</label> <label class="keep"><input type="checkbox" data-keep="${key}" ${S.order.keep_fields.includes(key)?'checked':''}>Wert behalten</label></div>`;
+}
+function snapshot(article){
+ return {...clone(article),source_kett:article.rapport_kett,source_schuss:article.rapport_schuss};
+}
+function sourceInfo(f){if(!f.id)return 'Bitte Stoff auswählen.';if(f.raw_kett!==undefined)return 'Quelle: Kett '+esc(f.raw_kett||'offen')+' / Schuss '+esc(f.raw_schuss||'offen')+' · Einheit und Musterstatus ungeklärt.';
+ if(f.source_kett===undefined)return f.mode==='provided'?'Manuelle Angaben zur Bahn.':'Historischer Stand. Ursprüngliche Quellenwerte sind separat nicht dokumentiert.';
+ return ['kett','schuss'].map(k=>k[0].toUpperCase()+k.slice(1)+' laut Artikel '+fmt(f['source_'+k])+' cm'+(Number(f['rapport_'+k])!==Number(f['source_'+k])?' · manuell geändert':'')).join(' / ');
+}
+function statusOf(f){return f.pattern_status||(f.patterned||+f.source_kett||+f.source_schuss||+f.rapport_kett||+f.rapport_schuss?'pattern':'plain');}
+function materialSearch(kind, label) {
+ const id = `${kind}Search`;
+ return `<div class="material-search"><label for="${id}">${label}</label>
+   <input id="${id}" type="search" data-search="${kind}" role="combobox" aria-expanded="false"
+          aria-autocomplete="list" aria-controls="${id}Hits" autocomplete="off">
+   <div id="${id}Hits" class="material-hits" role="listbox" aria-label="${label}" hidden></div></div>`;
+}
+
+function closeHits(input) {
+ const list = $(input.getAttribute('aria-controls'));
+ list.hidden = true;
+ input.setAttribute('aria-expanded','false');
+ input.removeAttribute('aria-activedescendant');
+}
+
+function showHits(input) {
+ const kind = input.dataset.search;
+ const words = input.value.toLocaleLowerCase('de').trim().split(/\s+/);
+ if (!words[0]) { closeHits(input); return; }
+ const hits = articleList(kind).filter(a => words.every(word => a.name.toLocaleLowerCase('de').includes(word)));
+ const list = $(input.getAttribute('aria-controls'));
+ list.innerHTML = hits.map((a,i) => `<div id="${input.id}Hit${i}" role="option" aria-selected="false"
+   data-hit="${esc(a.id)}">${esc(a.name)}</div>`).join('') || '<div role="option" aria-disabled="true">Keine Treffer</div>';
+ list.hidden = false;
+ list.scrollTop = 0;
+ input.setAttribute('aria-expanded','true');
+ input.removeAttribute('aria-activedescendant');
+}
+
+function acceptHit(input, hit) {
+ const id = input.dataset.search === 'foam' ? 'p_foam_article' : 'p_fabric_id';
+ const select = $(id);
+ select.value = hit.dataset.hit;
+ input.value = hit.textContent;
+ closeHits(input);
+ select.dispatchEvent(new Event('change',{bubbles:true}));
+ $(id).focus();
+}
+
+document.addEventListener('input', e => { if (e.target.dataset.search) showHits(e.target); });
+document.addEventListener('pointerdown', e => {
+ for (const input of document.querySelectorAll('[data-search][aria-expanded="true"]')) {
+   if (!input.parentElement.contains(e.target)) closeHits(input);
+ }
+ if (e.pointerType === 'mouse' && e.target.closest('[data-hit]')) e.preventDefault();
+});
+document.addEventListener('click', e => {
+ const hit = e.target.closest('[data-hit]');
+ if (hit) acceptHit(hit.closest('.material-search').querySelector('input'), hit);
+});
+document.addEventListener('keydown', e => {
+ const input = e.target;
+ if (!input.dataset.search) return;
+ if (e.key === 'Escape' || e.key === 'Tab') { closeHits(input); return; }
+ const list = $(input.getAttribute('aria-controls'));
+ if (!['ArrowDown','ArrowUp','Enter'].includes(e.key)) return;
+ if (list.hidden && e.key !== 'Enter') showHits(input);
+ if (list.hidden) return;
+ const options = Array.from(list.querySelectorAll('[data-hit]'));
+ if (!options.length) return;
+ const current = options.findIndex(o => o.getAttribute('aria-selected') === 'true');
+ e.preventDefault();
+ if (e.key === 'Enter') { acceptHit(input, options[Math.max(0,current)]); return; }
+ const index = e.key === 'ArrowDown' ? Math.min(options.length-1,current+1) : current < 0 ? options.length-1 : Math.max(0,current-1);
+ if (current >= 0) options[current].setAttribute('aria-selected','false');
+ options[index].setAttribute('aria-selected','true');
+ input.setAttribute('aria-activedescendant', options[index].id);
+ options[index].scrollIntoView({block:'nearest'});
+});
+const bookCache=new Map(), fleeceCache=new Map();
+async function loadBooks(versions={}) {
+ for(const id of Object.values(versions||{})){
+   if(!id)continue;
+   if(!bookCache.has(id))bookCache.set(id,await api('/api/catalog/'+id));
+   if(id.startsWith('foam-')&&!fleeceCache.has(id))fleeceCache.set(id,await api('/api/fleece/'+id));
+ }
+}
+function articleList(kind){
+ if(!S.order?.catalog_versions)return kind==='fabric'?S.order.settings.fabrics:S.order.settings.foam_articles;
+ return bookCache.get(S.order.catalog_versions[kind])||[];
+}
+function emptyFabric(){
+ return {id:'',name:'Bitte Stoff auswählen',width:'',source:'',pattern_status:'unknown',patterned:false,price_lfm:null,rapport_kett:0,rapport_schuss:0};
+}
+function importHistory() {
+ return S.sources.log.map(x=>`<p>${esc(date(x.stamp))} · ${esc(SOURCE_NAMES[x.kind])} · ${esc(x.result)}</p>`).join('');
+}
+function importBox() {
+ return '<h3>Artikelquellen</h3><p>Pro Quelle den lokalen Ordner angeben. Ein neuer Quellenstand gilt für neue Angebote.</p>' +
+ Object.entries(SOURCE_NAMES).map(([k,name]) => {
+   const last = S.sources.latest[k];
+   const active = S.sources.versions[k] ? 'Lokaler Stand verfügbar.' : 'Noch kein gültiger Import.';
+   return `<div class="source-entry"><label>${name} · Ordner<input id="path_${k}" value="${esc(S.sources.folders[k]||'')}"></label>
+   <button data-action="import-book" data-kind="${k}">Quelle importieren</button>
+   <p id="srcStatus_${k}" role="status">${last ? esc(date(last.stamp)+' · '+last.result)+' ' : ''}${active}</p></div>`;
+ }).join('') + `<details><summary>Importhistorie</summary><div id="importlog">${importHistory()}</div></details>`;
+}
+const SOURCE_NAMES = {fabric:'Quelle_Stoffe.xlsx',foam:'Quelle_Schaum.xlsx',work:'Quelle_Arbeit.xlsx'};
+function stockName(f){return [f.supplier,f.collection,f.color].filter(Boolean).join(' · ')||f.name;}
+function stockLine(g,i){
+ const manual=g.fabric.mode==='provided'?g.fabric.available_length/100:S.order.fabric_overrides[g.key],edit=S.amountKey===g.key;
+ return `<article class="stockline"><b>${esc(stockName(g.fabric))}</b><span>Errechnet: ${g.chosen?fmt(g.chosen.length/100,3)+' lfm':'offen'}</span><span>${g.fabric.mode==='provided'?'Vorrat':'lfm Bestellung'}: ${manual==null?'offen':fmt(manual,3)+' lfm'}</span><button data-action="edit-amount" data-index="${i}">Menge ändern</button><button data-action="variant-view" data-index="${i}">Anordnung ansehen</button>${edit?amountInput(g,i):''}${g.committed.shortage||g.committed.exceeded?'<p class="notice error">Menge und Vorrat prüfen.</p>':''}</article>`;
+}
+function amountInput(g,i){
+ const stock=g.fabric.mode==='provided';
+ const value=stock?g.fabric.available_length/100:(S.order.fabric_overrides[g.key]??(g.chosen?g.chosen.length/100:''));
+ return `<label>${stock?'Verfügbarer Vorrat (lfm)':'lfm Bestellung'}<input data-override="${i}" id="manual_${i}" value="${esc(value)}" inputmode="decimal"></label><button data-action="amount" data-index="${i}">${stock?'Vorrat speichern':'Bestellung bestätigen'}</button>`;
+}
+function extraRows(order) {
+ const records = bookCache.get(order.catalog_versions?.work);
+ return records ? records.filter(r=>r.sheet==='Pauschalen'||r.sheet==='Zusätze') : order.settings.pauschalen;
+}
+function calcDialog(kind,index){
+ const key=kind==='supplement'?'extra_work_items':'extras';
+ const choices=kind==='supplement'?services(S.order.extra_work_version):extraRows(S.order);
+ const p=S.order.items[index],x=S.order[key]?.[index]||{},time=kind==='time',dlg=$('calcEditor');
+ dlg.innerHTML=`<form><div class="dialoghead"><h2>${time?'Arbeitszeit · Position '+p.seq:esc(choices[index].name)}</h2></div><div class="dialogbody">${time?`<label>Erfasste Stunden<input name="hours" inputmode="decimal" value="${esc(('entered_hours' in p?p.entered_hours:p.labor_hours)??'')}"></label>`:`<label><input name="selected" type="checkbox" ${x.selected?'checked':''}> Ausgewählt</label>${[['qty','Menge'],['amount','Betrag (EUR)'],['basis','Bezugsgröße']].map(([key,label])=>`<label>${label}<input name="${key}" value="${esc(x[key]??'')}"></label>`).join('')}`}<p>Manuelle Angabe. Der Quellenansatz ist in der Kalkulation separat ausgewiesen.</p><div id="calcError" role="alert"></div></div><div class="dialogfooter"><button type="button" id="cancelCalc">Verwerfen</button><button class="primary">Speichern</button></div></form>`;
+ const form=dlg.querySelector('form');form.oninput=()=>form.dataset.unsaved='true';const cancel=()=>{if(form.dataset.unsaved==='true'&&!confirm('Änderung verwerfen?'))return;dlg.close();dlg.innerHTML='';};$('cancelCalc').onclick=cancel;dlg.oncancel=e=>{e.preventDefault();cancel();};
+ form.onsubmit=e=>{e.preventDefault();run(async()=>{const old=clone(S.order);try{const values=Object.fromEntries(new FormData(form));if(time)S.order.items[index].entered_hours=values.hours||null;else{S.order[key]??={};S.order[key][index]={...values,selected:!!values.selected};}await persist(false);dlg.close();dlg.innerHTML='';render();}catch(err){S.order=old;$('calcError').textContent=err.message;} });};
+ if(!dlg.open)dlg.showModal();
+}
+const square=value=>value==null?'offen':value.toLocaleString('de-AT',{minimumFractionDigits:2,maximumFractionDigits:2});
+
+
+function homeView(){
+  const list=S.orders.filter(o=>S.offerFilter!=='open'||(o.processing_status||'open')==='open').filter(o=>!S.offerQuery||[o.customer.name,o.title,o.quote_no].join(' ').toLocaleLowerCase('de').includes(S.offerQuery));
+  return `<div class="titleline"><div><h1>Angebote</h1><div class="muted">Kunden wählen und Angebote bearbeiten.</div></div><div class="actions"><button data-action="customer">Neuer Kunde</button><button data-action="customer-edit" ${!S.customers.length?'disabled':''}>Kunde bearbeiten</button></div></div><div class="notice info">Offline-Prototyp 03 – Arbeitsstand · Erfassung und Stoffzuschnitt mit Testmaterial. Kalkulation und Dokumentausgabe sind offen.</div><label for="clients">Kunden suchen<input id="clients" type="search" value="${esc(S.clientQuery||'')}"></label><details class="clientlist"><summary>Kundenliste</summary><div id="clientRows">${clientRows()}</div></details><section class="panel"><div class="panelhead"><h2>Gespeicherte Angebote</h2><span>${list.length} von ${S.orders.length}</span></div><div class="panelbody grid two"><label for="offerSearch">Kunde / Angebot suchen<input type="search" id="offerSearch" value="${esc(S.offerQuery||'')}" autocomplete="off"></label><label for="offerFilter">Bearbeitung<select id="offerFilter"><option value="all" ${S.offerFilter!=='open'?'selected':''}>Alle Angebote</option><option value="open" ${S.offerFilter==='open'?'selected':''}>Nur offene Angebote</option></select></label></div><div id="offerRows">${offerRows(list)}</div></section><div class="sectionactions"><button data-action="bin">Papierkorb</button><button data-action="demo">Testfall 2,88 / 3,00 lfm anlegen</button><button data-action="demo180">Testfall 180 cm / 2,80 lfm anlegen</button><button class="primary" style="margin-left:auto" data-action="new">Neues Angebot →</button></div>`;
+}
+
+function headerField(label,key,options=null,span=''){
+  const id='h_'+key,o=S.order;
+  const input=options?`<select id="${id}" data-header="${key}">${options.map(([v,t])=>`<option value="${esc(v)}" ${o[key]===v?'selected':''}>${esc(t)}</option>`).join('')}</select>`:key==='remark'?`<textarea id="${id}" data-header="${key}">${esc(o[key])}</textarea>`:`<input id="${id}" data-header="${key}" value="${esc(o[key])}">`;
+  return `<div class="field ${span}"><div class="fieldcaption"><label for="${id}">${esc(label)}</label></div>${input}</div>`;
+}
+function orderView(){
+  const o=S.order,current=S.customers.find(c=>c.id===o.customer_id);
+  const customer=o.id&&o.customer?.id===o.customer_id?o.customer:current;
+  const changed=customer&&current&&['name','address','phone','email','number'].some(k=>(customer[k]||'')!==(current[k]||''));
+  return `<div class="titleline"><div><h1>${o.id?'Angebot bearbeiten':'Neues Angebot anlegen'}</h1><div class="muted">Kunde auswählen, Projekt erfassen und zum Aufmaß wechseln.</div></div></div>
+  <div class="order-columns"><section class="panel"><div class="panelhead"><h2>Kunde</h2></div><div class="panelbody">
+${o.id?'<button data-action="change-customer">Kunde ändern</button>':`  <div class="customersearch"><label for="customerSearch">Kunden suchen</label><input id="customerSearch" type="search" placeholder="Nach Namen filtern" autocomplete="off"></div>
+  ${headerField('Kunde *','customer_id',[['','Bitte auswählen'],...S.customers.map(c=>[c.id,c.name])])}
+`}
+  <dl class="customerdata"><dt>Name</dt><dd>${esc(customer?.name||'—')}</dd><dt>Kundennummer</dt><dd>${esc(customer?.number||"—")}</dd>${o.id && (o.customer_no||"")!==(customer?.number||"")?`<dt>Abweichender Angebotsaltstand</dt><dd>${esc(o.customer_no||"leer")} · Zuordnung offen</dd>`:""}<dt>Adresse</dt><dd>${esc(customer?.address||'—')}</dd><dt>Telefon</dt><dd>${esc(customer?.phone||'—')}</dd><dt>E-Mail</dt><dd>${esc(customer?.email||'—')}</dd></dl>
+  <div class="customerbuttons"><button data-action="customer">+ Neuer Kunde</button><button data-action="customer-edit" ${!S.customers.length?'disabled':''}>Kunde bearbeiten</button></div>
+  <p class="smalltext muted">${o.id?'Gespeicherte Kundendaten dieses Angebots.':'Die Kundendaten werden beim Anlegen in das Angebot kopiert.'}</p>
+  ${changed?'<div class="notice info">Die Kundenstammdaten wurden geändert. Dieses Angebot behält seine bisherigen Kundendaten; neue Angebote verwenden die aktuellen Angaben.</div>':''}
+  ${headerField('Bemerkungen','remark',null,'full')}
+  ${o.order_no?`<p class="smalltext muted">Referenz aus dem Altbestand · bisherige Auftragsnummer: ${esc(o.order_no)}</p>`:''}<div class="notice info">Bearbeitungsende bedeutet weder Annahme noch Ablehnung durch den Kunden. Die Kategorie gilt als Vorgabe für neue Positionen.</div><div class="notice info">FA/FaR gilt als Vorgabe für neue Positionen. Bereits gespeicherte Positionen behalten ihre Abrechnungsart. Nummern werden manuell vergeben.</div>
+</div></section><section class="panel"><div class="panelhead"><h2>Angebot</h2></div><div class="panelbody"><div class="grid three">
+  ${headerField('Kategorie','default_category',[['Polsterungen','Polsterungen']])}<fieldset class="offer-status"><legend>Status</legend>${[['open','Offen'],['completed','Abgeschlossen']].map(([v,t])=>`<label class="checkline"><input type="radio" name="status" data-header="processing_status" value="${v}" ${o.processing_status===v?'checked':''}>${t}</label>`).join('')}</fieldset>${headerField('Angebotsnummer','quote_no')}
+  ${headerField('Projektbezeichnung *','title',null,'span2')}${headerField('Abrechnung · Vorgabe','billing',[['FA','Facharbeiter (FA)'],['FaR','Facharbeiter Regie (FaR)']])}</div>
+  <h3>Aufmaßpositionen</h3>${o.items.length?o.items.map(p=>`<p>${posLink(p)}</p>`).join(''):'<p>Noch keine Positionen erfasst.</p>'}
+  <div id="formerror" class="notice error" hidden></div></div></section></div>
+  <p>* Pflichtfeld</p><div class="actionbar orderbar"><button data-action="back-offers">← Angebote</button><div class="actions"><button data-action="discard-header">Verwerfen</button><button class="quiet" data-action="save">Speichern</button></div><button class="primary" data-action="save-open">Aufmaß →</button></div>`;
+}
+function syncHeader(){if(S.view!=='order')return;document.querySelectorAll('[data-header]:not([type=radio]),[data-header]:checked').forEach(el=>S.order[el.dataset.header]=el.value);}
+function syncDraft(){if(S.view!=='measure'||!S.draft)return;document.querySelectorAll('[data-p]').forEach(el=>!el.closest('[data-only][hidden]')&&set(S.draft,el.dataset.p,el.dataset.p==='fabric.available_length'?(el.value===el.defaultValue?(el.dataset.originalCm===''?'':Number(el.dataset.originalCm)):el.value.trim()===''?'':Freiraum.rounded(Freiraum.n(el.value)*100)):el.dataset.present?(el.checked?el.dataset.present:'new'):el.type==='checkbox'?el.checked:el.value));}
+function measureView(){
+  if(!S.draft)S.draft=carriedDraft(S.order.items.at(-1));
+  const p=S.draft, existing=!!S.edit;const area=S.order.work_areas.find(a=>a.id===p.area_id);if(area&&area.category!=='Polsterungen')return `<h1>Aufmaß · Arbeitsbereiche</h1>${context()}${areaChooser()}<div class="notice info">${esc(area.category)} ist vorgemerkt. Eingaben und Berechnungen sind noch nicht ausgearbeitet.</div>${stepsTable()}`;
+  return `<div class="titleline measuretitle"><div><h1>Aufmaß <small>${esc(S.order.customer?.name)} · ${esc(S.order.title)}</small></h1><div class="muted">${existing?'Gespeicherte Position '+p.seq+' · '+(S.formDirty?'ungespeicherte Änderungen':'unverändert'):'Neue Position · noch nicht gespeichert'}</div></div><div class="actions"><button data-action="new-position">+ Neue Position</button><button class="quiet" data-action="save">Angebot speichern</button></div></div>${context()}${areaChooser()}
+  <div class="measure-columns"><section class="panel"><div class="panelhead"><h2>${existing?'Position '+p.seq+' bearbeiten':'Position erfassen'}</h2><span class="pill">Glatt · cm</span></div><div class="panelbody"><div class="grid two">
+  <div class="presence full">${presence('Platte vorhanden','plate_mode','existing')}${presence('Schaum vorhanden','foam_mode','existing')}${presence('Stoff vorhanden','fabric.mode','provided')}</div>
+  ${field('Art','work',p.work,{keep:true,options:legacyOptions('Platte',p.work)})}${field('Bezeichnung','label',p.label,{keep:true})}
+  ${field('Ausführung','execution',p.execution||'',{keep:true,options:[...(!p.execution?[['','Altposition · offen']]:[]),['glatt','glatt']]})}
+  <div class="subsection full"><h3>Maße</h3></div>
+  ${field('Länge (cm) *','length',p.length,{keep:true,type:'decimal'})}${field('Breite (cm) *','width',p.width,{keep:true,type:'decimal'})}
+  ${field('Anzahl *','quantity',p.quantity,{keep:true,type:'integer'})}${field('Plattenstärke (cm) *','plate_thickness',p.plate_thickness,{keep:true,type:'decimal'})}
+  ${shapeFields(p)}
+  ${field('Bemerkung','remark',p.remark,{keep:true,span:'full'})}
+  </div><p class="fieldhint">Neue Positionen starten mit der Angebotsvorgabe ${esc(S.order.billing)}. Abweichungen gelten nur für diese Position.</p></div></section>
+  <section class="panel"><div class="panelhead"><h2>Material</h2></div><div class="panelbody"><div class="grid two">
+  <div class="subsection full"><h3>Schaumstoff</h3></div>
+  ${field('Stärke (cm) *','foam_height',p.foam_height,{keep:true,type:'decimal'})}
+  <div data-only="foam-new">${field('Verarbeitung','foam_kind',p.foam_kind,{keep:true,options:[['','Offen'],...legacyOptions('Normal',p.foam_kind)]})}</div>
+  <div data-only="foam-new" class="searchpair full">${materialSearch('foam','Schaum suchen')}${field('Qualität','foam_article',p.foam_article,{keep:true,options:[['','Offen'],...articleList('foam').map(f=>[f.id,f.name]),...(p.foam_article&&!articleList('foam').some(a=>a.id===p.foam_article)?[[p.foam_article,p.foam_article+' · Altstand']]:[])]})}</div>
+  <div class="subsection full presence"><h3>Stoff</h3>${field('90° drehen erlaubt','allow_rotation',p.allow_rotation,{keep:true,type:'checkbox'})}</div><div data-only="fabric-new" class="searchpair full">${materialSearch('fabric','Stoff suchen')}
+  ${field('Stoffartikel','fabric.id',p.fabric.id,{keep:true,options:catalogOptions(p.fabric)})}</div>
+  ${field('Zugabe je Seite (cm) *','allowance',p.allowance,{keep:true,type:'decimal'})}
+  ${field(p.fabric.raw_kett!==undefined?'Manuelle Angabe Kett (cm)':'Rapport Kett (cm)','fabric.rapport_kett',p.fabric.rapport_kett,{keep:true,type:'decimal'})}${field(p.fabric.raw_schuss!==undefined?'Manuelle Angabe Schuss (cm)':'Rapport Schuss (cm)','fabric.rapport_schuss',p.fabric.rapport_schuss,{keep:true,type:'decimal'})}
+  ${suppliedPicker(p)}${p.fabric.mode==='provided'?field('Musterstatus','fabric.pattern_status',statusOf(p.fabric),{options:[['unknown','Ungeklärt'],['plain','Ohne Muster'],['pattern','Mit Muster']]}):''}<div data-only="fabric-provided">${field('Stoffbezeichnung *','fabric.provided_ref',p.fabric.provided_ref,{keep:true})}</div>
+  <div data-only="fabric-provided">${field('Verfügbare Länge (lfm) *','fabric.available_length',p.fabric.available_length==null||p.fabric.available_length===''?'':Number((p.fabric.available_length/100).toPrecision(15)),{keep:true,type:'decimal'})}</div>
+  ${p.fabric.mode==='provided'?field('Stoffbreite (cm) *','fabric.width',p.fabric.width,{keep:true,type:'decimal'}):catalogDisplay(p)}
+    </div><details class="extra" ${(p.fabric.patterned||p.fabric.rapport_kett>0||p.fabric.rapport_schuss>0)?'open':''}><summary>Rapport · ungeklärte Musterregeln</summary><div class="grid two">
+  <div id="sourceInfo" class="full smalltext muted">${sourceInfo(p.fabric)}</div>
+  <div data-only="fabric-new" class="full"><div class="smalltext muted">VK-Testansatz siehe Artikelstand. Artikelwerte in den Einstellungen bearbeiten.</div></div>
+  </div></details><button data-action="position-services">Extras${p.position_services?.indices.length?' ('+p.position_services.indices.length+')':''}</button></div></section></div>
+  <div id="cutpreview" class="cutpreview"></div>
+  <div class="actionbar orderbar"><button data-action="nav" data-view="summary">Zusammenfassung</button><div class="actions"><button class="primary" data-action="take">Übernehmen</button><button data-action="cancel-edit" ${!S.formDirty?'disabled':''}>Verwerfen</button></div><button data-action="new-position">Neue Position</button></div>
+  <div id="formerror" class="notice error" hidden></div>${stepsTable()}`;
+}
+function catalogOptions(f){const entries=[['','Bitte Stoff auswählen'],...articleList('fabric').map(v=>[v.id,v.name])];if(f.id&&f.mode==='new'&&!entries.some(v=>v[0]===f.id))entries.push([f.id,f.name]);return entries;}
+function updateVisibility(){for(const el of document.querySelectorAll("[data-shape]"))el.hidden=!S.draft[el.dataset.shape];const p=S.draft;document.querySelectorAll('[data-only]').forEach(el=>{const k=el.dataset.only;el.hidden=!({'foam-new':p.foam_mode==='new','plate-new':p.plate_mode==='new','fabric-new':p.fabric.mode==='new','fabric-provided':p.fabric.mode==='provided'}[k]);});}
+function updatePreview(){try{if($('sourceInfo'))$('sourceInfo').textContent=sourceInfo(S.draft.fabric);if(['foam_height','allowance'].some(k=>String(S.draft[k]??'').trim()==='')){
+ $('cutpreview').textContent='Für das Schnittmaß bitte Schaumstärke und Zugabe eingeben.';return;}const p=readPosition(false);if(!p.length||!p.width){$('cutpreview').textContent='Schnittmaß = Plattenmaß + 2 × (Schaumstärke + Plattenstärke + Stoffzugabe je Seite).';return;}const c=Freiraum.cut(p);$('cutpreview').textContent=`Schnitt außen: ${fmt(c.length)} × ${fmt(c.width)} cm · Platte ${fmt(p.length)} × ${fmt(p.width)} cm · ${fmt(p.quantity,0)} Stück.`;}catch{} }
+function readPosition(check=true){syncDraft();const p=clone(S.draft);if(check&&[p.foam_height,p.allowance].some(v=>String(v??'').trim()===''))throw new Error('Schaumstärke und Zugabe vollständig eingeben.');if(check&&p.fabric.mode==='new'&&!p.fabric.id)throw new Error('Bitte Stoff auswählen oder eine bereitgestellte Bahn erfassen.');if(check){for(const [flag,keys] of [['nose',['nose_cm']],['backrest',['top_cm','bottom_cm']]])if(p[flag])for(const key of keys){if(!/^\d{1,2}(?:[.,]\d{1,2})?$/.test(String(p[key]??''))){$('p_'+key)?.setAttribute('aria-invalid','true');$('p_'+key)?.focus();throw new Error('Zusatzmaß in cm mit höchstens zwei Stellen vor und nach dem Komma eingeben.');}}Freiraum.validate(p);}for(const k of ['length','width','quantity','plate_thickness','foam_height','allowance'])p[k]=Freiraum.n(p[k]);for(const k of ['labor_hours','foam_manual','plate_manual'])p[k]=p[k]===''||p[k]===null?null:Freiraum.n(p[k]);for(const k of ['width','rapport_kett','rapport_schuss'])p.fabric[k]=Freiraum.n(p.fabric[k]);p.fabric.price_lfm=p.fabric.price_lfm===''||p.fabric.price_lfm===null?null:Freiraum.n(p.fabric.price_lfm);if(p.fabric.mode==='provided'){p.fabric.pattern_status=statusOf(p.fabric);p.fabric.available_length=Freiraum.n(p.fabric.available_length);p.fabric.roll_id=p.fabric.roll_id||(p.fabric.id!=='provided:'?p.fabric.id:crypto.randomUUID());p.fabric.id=p.fabric.roll_id;p.fabric.name=p.fabric.provided_ref.trim()||'Bereitgestellter Stoff';p.fabric.source='Vom Kunden bereitgestellt · manuell erfasst';p.fabric.price_lfm=null;}else{p.fabric.available_length=null;p.fabric.provided_ref='';}if(p.foam_mode==='existing'){p.foam_manual=null;p.foam_article='';}if(p.plate_mode==='existing')p.plate_manual=null;p.work=p.work.trim();p.label=p.label.trim();p.remark=p.remark.trim();if(check){if(!p.work)throw new Error('Arbeit / Teilbereich fehlt.');Freiraum.validate(p);}return p;}
+function posLink(p,label){return `<a href="#position" data-action="edit" data-id="${esc(p.id)}">${esc(label||('Pos. '+p.seq+' · '+[p.work,p.label].filter(Boolean).join(' · ')))}</a>`;}
+function shapeFields(p){
+ function shape(flag,title,measures){return '<div>'+field(title,flag,!!p[flag],{type:'checkbox'})+`<div data-shape="${flag}">${measures.map(([key,label])=>field(label,key,p[key]??'',{type:'decimal'})).join('')}</div></div>`;}
+ return '<fieldset class="full special"><legend>Sonderformen</legend>'+shape('nose','Polsternase',[['nose_cm','Polsternase (cm)']])+shape('backrest','Formlehne',[['top_cm','Oben (cm)'],['bottom_cm','Unten (cm)']])+'</fieldset>';
+}
+function tabulate(headers,rows){return `<div class="tablewrap"><table><thead><tr>${headers.map(h=>'<th>'+esc(h)+'</th>').join('')}</tr></thead><tbody>${rows.map(row=>'<tr>'+row.map(cell=>'<td>'+cell+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`;}
+function stepsTable(){return `<section class="panel"><div class="panelhead"><h2>Aufmaßpositionen · ${S.order.items.length}</h2></div>${tabulate(['Position','Art und Bezeichnung','Plattenmaße','Anzahl','Material'],S.order.items.map(p=>[p.seq,posLink(p,[p.work,p.label].filter(Boolean).join(' · ')),fmt(p.length)+' × '+fmt(p.width)+' cm',p.quantity,esc(p.fabric.name)+'<br>Platte '+(p.plate_mode==='new'?'neu':'vorhanden')+' · Schaum '+(p.foam_mode==='new'?'neu':'vorhanden')+' · '+fmt(p.foam_height)+' cm']))}</section>`;}
+function summaryView() {
+ const o = S.order, closed = o.processing_status === 'completed';
+ const groups = Freiraum.summary(o.items);
+ const rows = groups.map(g => {
+   const p = g.position;
+   const originals = g.steps.map(n => o.items.find(item => item.seq === n));
+   const action = originals.length===1 ? `data-action="edit" data-id="${esc(p.id)}"` : `data-action="choose-position" data-steps="${g.steps.join(',')}"`;
+   return [`<a href="#position" class="row-action" ${action}>${esc([p.work,p.label].filter(Boolean).join(' · '))}</a>`,
+           g.quantity+' Stück',fmt(p.length)+' × '+fmt(p.width)+' cm',fmt(p.plate_thickness)+' cm',fmt(p.foam_height)+' cm',esc(p.fabric.name)];
+ });
+ return `<h1>Zusammenfassung</h1><div class="context summaryhead"><div>Kunde <b>${esc(o.customer.name)}</b> · Angebot <b>${esc(o.title)}</b> · Angebotsnummer <b>${esc(o.quote_no||'offen')}</b></div><div>Status <b class="${closed?'closed':'opened'}">${closed?'abgeschlossen':'offen'}</b></div></div>
+ <section class="panel summary-rows">${tabulate(['Art und Bezeichnung','Anzahl','Plattenmaße','Plattenstärke','Schaumstoffstärke','Stoffbezeichnung'],rows)}</section><div class="actionbar orderbar"><button data-action="nav" data-view="measure">← Aufmaß</button><button data-action="nav" data-view="cut">Zuschnitte →</button></div>`;
+}
+document.addEventListener('click', e => {
+ if (!e.target.closest('button,a')) e.target.closest('.summary-rows tbody tr')?.querySelector('.row-action')?.click();
+});
+function pieceRows(page){
+ const parts=new Map();
+ for(const p of page.originalPieces||page.row.pieces){const key=JSON.stringify([p.position.id,p.rotated,p.length,p.width]);if(!parts.has(key))parts.set(key,{p,count:0});parts.get(key).count+=page.originalPieces?1:page.repetitions;}
+ return [...parts.values()].map(({p,count})=>`<tr><td>Position ${p.position.seq} · ${esc(p.position.label||p.position.work)}</td><td>${count} × ${fmt(p.length)} × ${fmt(p.width)} cm</td><td>${count} × ${fmt(p.position.length)} × ${fmt(p.position.width)} cm</td><td>${p.rotated?'90° gedreht':'wie erfasst'}</td></tr>`).join('');
+}
+
+function plans(){
+ const savedKeys = new Set([...Object.keys(S.order.cut_choices), ...Object.keys(S.order.fabric_overrides)]);
+ return Freiraum.groupFabrics(S.order.items,savedKeys).map(g=>{
+  const input=Freiraum.planKey(g);let result=planCache.get(input);
+  if(!result){result={status:'pending',variants:[],message:'Zuschnittvarianten werden im Hintergrund gesucht …'};planCache.set(input,result);startSearch(input,g);}
+  const saved=S.order.cut_choices[g.key];const chosen=saved?.input_key===input?result.variants.find(p=>p.canonical===saved.canonical||p.legacyKeys?.includes(saved.canonical)):null;
+  const previewId=previewChoices.get(input);const preview=result.variants.find(p=>p.id===previewId)||chosen||result.variants[0];
+  const plan=preview?clone(preview):{status:result.status,message:result.message,length:null,rows:[]};
+  if(preview){const byId=new Map(g.items.map(p=>[p.id,p]));for(const row of plan.rows)for(const p of row.pieces)p.position=byId.get(p.position.id);}
+  const quantity=g.fabric.mode==='provided'?g.fabric.available_length/100:S.order.fabric_overrides[g.key];
+  const q=Freiraum.quantities(g,plan,quantity);
+  const committed=Freiraum.quantities(g,chosen||{status:"open",length:null},quantity);return {...g,input,result,plan,q,chosen,committed,stale:!!saved&&!chosen&&result.status==='ok',previewOnly:!!preview&&!chosen||!!chosen&&preview?.canonical!==chosen.canonical};
+});}
+
+function warnings(g){const a=[];if(g.plan.status!=='ok')a.push(g.plan.message);if(g.q.shortage)a.push('Die manuelle Menge ist kürzer als der aktuelle Zuschnittvorschlag. Dafür liegt kein passender Plan vor.');if(g.q.exceeded)a.push('Die verwendete Menge überschreitet die verfügbare Stofflänge.');return a;}
+function sourceNumber(value){
+ if(typeof value==='number')return Number.isFinite(value)&&value>=0?value:null;
+ if(typeof value!=='string'||! /^\d+(?:[.,]\d+)?$/.test(value.trim()))return null;
+ const n=Number(value.trim().replace(',','.'));return Number.isFinite(n)?n:null;
+}
+
+function shown(value,unit,precision=4){
+ if(unit.startsWith('€'))return value==null?'offen':moneyText(value)+unit.slice(1).replace(' brutto','');
+ return value==null?'offen':fmt(value,precision)+' '+unit;
+}
+
+function plateArea(p){return p.length*p.width*p.quantity/10000;}
+
+function sourceRate(records,billing){
+ const name=billing==='FA'?'facharbeiter':billing==='FaR'?'facharbeiter regie':'';
+ return records.find(r=>r.sheet==='Stundensätze'&&r.name.toLocaleLowerCase('de')===name)?.value??null;
+}
+
+function fold(title,lines,body,open=false){
+ const expanded=S.calcExpanded?.has(title);
+ return `<details class="calc-fold panel" data-section="${esc(title)}" ${expanded?'open':''}><summary><strong>${esc(title)}</strong>${Object.hasOwn(S.order.valuation?.areas||{},title)?`<b class="area-total">${moneyText(S.order.valuation.areas[title])}</b>`:''}
+ ${lines.map(line=>`<span>${esc(line)}</span>`).join('')}${open?'<b class="incomplete">Angaben offen</b>':''}</summary><div class="panelbody">${body}</div></details>`;
+}
+
+function fabricSection(groups){
+ const lines=[];let missing=!groups.length;
+ const rows=groups.map((g,i)=>{
+   const manual=S.order.fabric_overrides[g.key];
+   const supplied=g.fabric.mode==='provided';
+   const unit=sourceNumber(g.fabric.gross_vk);
+   const quantity=supplied?g.fabric.available_length/100:sourceNumber(manual);
+   // A saved length can already cover a feasible plan before a variant is chosen.
+   
+   const valid=quantity>0&&g.chosen&&g.committed.valid;
+   const amount=!supplied&&valid&&unit!=null?unit*quantity:null;
+   const price=supplied?'bereitgestellt · Preisbehandlung offen':`${shown(unit,'€/lfm brutto')} · ${shown(amount,'€ brutto')}`;
+   missing ||=amount==null||!g.chosen;
+   lines.push(`${stockName(g.fabric)} · errechnet ${shown(g.chosen?g.chosen.length/100:null,'lfm')} · ${supplied?'Vorrat':'bestellt'} ${shown(quantity,'lfm')} · ${price}`);
+   return stockLine(g,i)+`<p>${esc(price)} · ${esc(g.fabric.source||'Quelle offen')}</p>`;
+ }).join('');
+ return fold('Stoff',lines,rows||'Keine Stoffbahn erfasst.',missing);
+}
+
+function foamSection(items,qualities){
+ const groups=new Map();
+ for(const p of items){
+   const existing=p.foam_mode==='existing',article=qualities.get(p.foam_article);
+   const key=existing?'bestand':p.foam_article;
+   if(!groups.has(key))groups.set(key,{label:existing?'Vorhandener Schaum':article?.name||'Qualität offen',areaCm:0,volume:0,amount:0,incomplete:false,existing,rows:[]});
+   const g=groups.get(key),area=plateArea(p),areaCm=area*p.foam_height;
+   const rate=sourceNumber(article?.raw?.cmVK),normal=p.foam_kind==='Normal';
+   const amount=!existing&&normal&&rate!=null?areaCm*rate:null;
+   if(!existing&&(!normal||amount==null))g.incomplete=true;
+   g.areaCm+=areaCm;g.volume+=areaCm/100;g.amount+=amount??0;
+   g.rows.push([p.seq,p.quantity,shown(area,'m²'),shown(p.foam_height,'cm'),existing?'vorhanden':esc(p.foam_kind||'offen'),existing?'Bestand':shown(rate,'€/(m²·cm) brutto'),existing?'Bestand':shown(amount,'€ brutto'),existing?'':posLink(p,'Verarbeitung / Qualität ergänzen')]);
+ }
+ const gs=[...groups.values()];
+ const summary=gs.map(g=>g.existing?'Vorhandener Schaum · Bestand':`${g.label} · ${shown(g.volume,'m³')} geometrisch · ${shown(g.incomplete?null:g.amount,'€ brutto')}`);
+ const body=gs.map(g=>`<h3>${esc(g.label)}</h3>`+tabulate(['Position','Stück','Plattenfläche gesamt','Stärke','Verarbeitung','cmVK','Betrag',''],g.rows)).join('');
+ return fold('Schaum',summary,body||'Keine Positionen.',!gs.length||gs.some(g=>g.incomplete));
+}
+
+function fleeceSection(o){
+ const ref=fleeceCache.get(o.catalog_versions?.foam);
+ const rate=sourceNumber(ref?.raw),waste=sourceNumber(o.settings.vlies_waste);
+ const areas=new Map(o.work_areas.map(a=>[a.id,a.category]));
+ const eligible=o.items.filter(p=>areas.get(p.area_id)==='Polsterungen');
+ const unknown=o.items.some(p=>!areas.has(p.area_id));
+ const area=eligible.reduce((s,p)=>s+plateArea(p),0);
+ const qty=!unknown&&waste!=null&&o.items.length?area*(1+waste/100):null;
+ const total=qty!=null&&rate!=null?qty*rate:null;
+ const body=tabulate(['Position','Stück','Plattenfläche'],eligible.map(p=>[p.seq,p.quantity,shown(plateArea(p),'m²')]))+
+ `<p>${shown(area,'m²')} × (1 + ${shown(waste,'%')}) = ${shown(qty,'m²')} · ${shown(rate,'€/m² brutto')} · ${shown(total,'€ brutto')}</p>
+ <p>Alle Polsterpositionen einschließlich vorhandener Materialien. ${unknown?'Arbeitsbereich bei Altpositionen offen.':''} Quelle_Schaum.xlsx · Tabelle1 · Vlies · cmVK ${esc(ref?.cell||'')}</p>`;
+ return fold('Vlies',[`${shown(qty,'m²')} inkl. ${shown(waste,'%')} Verschnitt · ${shown(rate,'€/m² brutto')} · ${shown(total,'€ brutto')}`],body,total==null);
+}
+
+function laborSection(o,records){
+ let hours=0,cost=0,missing=!o.items.length;
+ const rows=o.items.map((p,i)=>{
+   const e=plateEstimate(p,records);
+   const h=e?p.quantity*e.hours:null;
+   if(e){hours+=h;cost+=e.amount;}else missing=true;
+   return [p.seq,fmt(p.length)+' × '+fmt(p.width)+' cm',p.quantity,esc(e?.size||'offen'),shown(e?.hours,'h'),shown(h,'h'),esc(p.billing)+' · '+shown(e?.rate,'€/h'),shown(e?.amount,'€'),shown('entered_hours' in p?p.entered_hours:p.labor_hours,'h'),`<button data-action="edit-time" data-index="${i}">Arbeitszeit ergänzen/ändern</button>`];
+ });
+ return fold('Arbeitszeit',[`${o.items.reduce((s,p)=>s+p.quantity,0)} Platten · ${shown(missing?null:hours,'h')} · ${shown(missing?null:cost,'€')} laut Quelle`],
+ tabulate(['Position','Maße','Stück','Klasse','h/Platte','Quellstunden','Satz','Quellbetrag','Manuell erfasst',''],rows)+'<p>Die Übersicht verwendet den Quellenansatz. Manuelle Stunden sind separat ausgewiesen.</p>'+workButton(o),missing);
+}
+
+function workButton(o){
+ return !workVersion(o)&&S.sources.versions.work?'<p>Für dieses ältere Angebot fehlt der Arbeitsquellenstand.</p><button data-action="attach-work">Aktuellen Arbeitsquellenstand für dieses Angebot übernehmen</button>':!workVersion(o)?'<p>Für dieses Angebot fehlt die Arbeitsquelle. Zuerst unter Einstellungen importieren.</p>':'';
+}
+
+function moneyText(value){
+ return value==null?'offen':Number(value).toLocaleString('de-AT',{minimumFractionDigits:2,maximumFractionDigits:2})+' €';
+}
+
+document.addEventListener('input',e=>{if(e.target.id==='billDiscount')e.target.dataset.unsaved=String(e.target.value!==e.target.defaultValue);});
+function totalsPanel(o){
+ const result=o.valuation||{},areas=result.areas||{};
+ const missing=Object.keys(areas).filter(k=>areas[k]==null);
+ const fields=[['Brutto vor Rabatt','gross'],['Netto vor Rabatt','net_before'],['Netto-Rabatt','net_discount'],['Netto nach Rabatt','net'],['Enthaltene MwSt. (20 %)','tax'],['Gesamtbetrag','total']];
+ return `<section class="panel"><div class="panelhead"><h2>Gesamtübersicht</h2></div><div class="panelbody">
+ ${missing.length?`<p class="notice">Unvollständig · Angaben offen für ${esc(missing.join(', '))}.</p>`:result.total==null?'<p class="notice">Gesamtbetrag offen · gespeicherten Rabatt prüfen.</p>':''}
+ <div class="bill-grid"><dl>${Object.entries(areas).map(([k,v])=>`<dt>${k}</dt><dd>${moneyText(v)}</dd>`).join('')}</dl>
+ <dl>${fields.map(([k,v])=>`<dt>${k}</dt><dd>${moneyText(result[v])}</dd>`).join('')}</dl></div>
+ <div class="stockline"><label>Rabatt (Brutto-Eurobetrag)<input id="billDiscount" inputmode="decimal" value="${esc(o.discount??'0.00')}"></label>
+ <button data-action="save-discount">Rabatt speichern</button></div><small>Alle Ansätze inklusive 20 % MwSt. · Bereichssummen auf Cent gerundet.</small></div></section>`;
+}
+
+async function saveDiscount(){
+ const value=$('billDiscount').value.trim().replace(',','.');
+ if(!/^\d+(?:\.\d{1,2})?$/.test(value))throw new Error('Rabatt als positiven Eurobetrag oder 0 mit höchstens zwei Nachkommastellen eingeben.');
+ const old=S.order.discount;S.order.discount=value;
+ try{await persist();}catch(e){if(old===undefined)delete S.order.discount;else S.order.discount=old;throw e;}
+ render();toast('Rabatt und Kalkulation gespeichert.');
+}
+
+function addExtrasDialog(){
+ const o=S.order,v=workVersion(o),rows=services(v);
+ const key=o.catalog_versions?.work?'extras':'extra_work_items';
+ const dlg=$('calcEditor');
+ dlg.innerHTML=`<form><div class="dialoghead"><h2>Auftragsextra hinzufügen</h2></div><div class="dialogbody">
+ ${rows.map((r,i)=>`<label class="service-choice"><input type="radio" required name="extra" value="${i}" ${o[key]?.[i]?.selected?'disabled':''}>${esc(r.name)} · ${r.sheet==='Pauschalen'?shown(r.value,'h')+' × '+shown(sourceRate(bookCache.get(v),o.billing),'€/h'):moneyText(r.value)}${o[key]?.[i]?.selected?' · gewählt':''}</label>`).join('')}
+ </div><div class="dialogfooter"><button type="button">Abbrechen</button><button class="primary">Hinzufügen</button></div></form>`;
+ dlg.querySelector('button').onclick=()=>dlg.close();
+ dlg.querySelector('form').onsubmit=e=>{e.preventDefault();run(async()=>{
+   const old=clone(o),i=Number(new FormData(e.target).get('extra'));
+   o[key]??={};o[key][i]={...o[key][i],selected:true};
+   try{await persist(false);}catch(e){S.order=old;throw e;}dlg.close();render();
+ });};dlg.showModal();
+}
+
+async function removeService(el){
+ if(!confirm('Diesen Extra-Ansatz entfernen?'))return;
+ const old=clone(S.order),i=Number(el.dataset.index);
+ if(el.dataset.position){
+   const p=S.order.items.find(p=>p.id===el.dataset.position);
+   p.position_services.indices=p.position_services.indices.filter(n=>n!==i);
+   if(!p.position_services.indices.length)delete p.position_services;
+ }else S.order[el.dataset.key][i].selected=false;
+ try{await persist(false);}catch(e){S.order=old;throw e;}render();
+}
+
+function extrasSection(o){
+ const rows=[],lines=[],history=[];
+ function entry(r,version,billing,i,p,key,x){
+   const src=p?'Position '+p.seq:'Auftrag';
+   const hourly=r?.sheet==='Pauschalen',rate=sourceRate(bookCache.get(version)||[],billing);
+   const amount=hourly?(rate==null?null:r.value*rate):r?.sheet==='Zusätze'?r.value:null;
+   const formula=hourly?`${fmt(r.value)} h × ${moneyText(rate)}/h`:r?.sheet==='Zusätze'?moneyText(r.value):'Historische manuelle Angabe';
+   const button=p?posLink(p,'Position bearbeiten'):`<button data-action="${key==='extras'?'edit-extra':'edit-supplement'}" data-index="${i}">Bearbeiten</button>`;
+   const detail=x?[x.qty!=null?'Menge '+fmt(x.qty):'',x.amount!=null?moneyText(x.amount):'',x.basis||''].filter(Boolean).join(' · '):'';
+   lines.push(`${src} · ${r.name} · ${moneyText(amount)}`);
+   rows.push([esc(r.name),esc(src),esc(formula)+(detail?'<br>Manuell: '+esc(detail):''),moneyText(amount),button+` <button data-action="remove-service" data-index="${i}" ${p?`data-position="${esc(p.id)}"`:`data-key="${key}"`}>Entfernen</button>`]);
+ }
+ for(const p of o.items){
+   const sel=p.position_services;if(sel)for(const i of sel.indices)entry(services(sel.version)[i],sel.version,p.billing,i,p);
+ }
+ function fromOrder(catalog,key,v){
+   for(const [index,x] of Object.entries(o[key]||{})){
+     const i=Number(index);
+     if(x.selected)entry(catalog[i],v,o.billing,i,null,key,x);
+     else if(x.qty!=null||x.amount!=null||x.basis)history.push(`<p>${esc(catalog[i]?.name)} · Menge ${fmt(x.qty)} · ${moneyText(x.amount)} · ${esc(x.basis)} <button data-action="${key==='extras'?'edit-extra':'edit-supplement'}" data-index="${i}">Bearbeiten</button></p>`);
+   }
+ }
+ fromOrder(extraRows(o),'extras',o.catalog_versions?.work);
+ if(o.extra_work_version)fromOrder(services(o.extra_work_version),'extra_work_items',o.extra_work_version);
+ const body=(rows.length?tabulate(['Leistung','Herkunft','Ansatz · einmal','Betrag',''],rows):'<p>Keine Extras gewählt.</p>')+
+ (workVersion(o)?'<button data-action="add-extra">+ Extra hinzufügen</button>':workButton(o))+
+ (history.length?'<details><summary>Frühere manuelle Angaben ohne aktiven Ansatz</summary>'+history.join('')+'</details>':'');
+ return fold('Extras',lines.length?lines:['Keine ausgewählt'],body,o.valuation?.areas.Extras==null);
+}
+
+function changeRollLength(order,fabric,cm){
+ const id=fabric.roll_id||fabric.id;
+ const same=p=>p.fabric.mode==='provided'&&(p.fabric.roll_id||p.fabric.id)===id;
+ const members=order.items.filter(same);
+ if(!id||id==='provided:'||members.length>1&&!fabric.roll_id)throw new Error('Bahnzuordnung nicht eindeutig. Die ursprünglichen Positionen prüfen.');
+ const before=Freiraum.groupFabrics(members);
+ members.forEach(p=>p.fabric.available_length=cm);
+ const after=Freiraum.groupFabrics(members);
+ if(before.length===1&&after.length===1){
+   const key=before[0].key,saved=order.cut_choices[key];
+   if(saved&&saved.input_key===Freiraum.planKey(before[0])){
+     delete order.cut_choices[key];
+     order.cut_choices[after[0].key]={...saved,input_key:Freiraum.planKey(after[0])};
+   }
+ }
+}
+
+async function saveRoll(g,input){
+ const cm=Freiraum.rounded(Freiraum.n(input.value)*100);
+ if(!input.value.trim()||!Number.isFinite(cm)||cm<.1||cm>100000)throw new Error('Gültigen Vorrat von 0,001 bis 1.000 lfm eingeben.');
+ const old=clone(S.order);
+ try{changeRollLength(S.order,g.fabric,cm);await persist(false);}catch(e){S.order=old;throw e;}
+ S.amountKey=null;render();
+}
+function calcView(){
+ const o=S.order, qualities=new Map(articleList('foam').map(a=>[a.id,a]));
+ const records=bookCache.get(workVersion(o))||[];
+ const items=o.items;
+ const foam=p=>p.foam_mode==='existing'?'vorhanden':qualities.get(p.foam_article)?.name||'offen';
+ const cloth=p=>stockName(p.fabric)||'offen';
+ const count=items.reduce((s,p)=>s+p.quantity,0);
+ const fresh=items.reduce((s,p)=>s+(p.plate_mode==='new'?p.quantity:0),0);
+ const names=f=>[...new Set(items.map(f))].join(', ');
+ const base=tabulate(['Position','Art','Ausführung','Anzahl','Platte','Schaum','Stoff'],items.map(p=>[p.seq,esc(p.work),esc(p.execution||'offen'),p.quantity,p.plate_mode==='new'?'neu':'vorhanden',esc(foam(p)),esc(cloth(p))]));
+ const legacy=items.filter(p=>p.plate_manual!=null||p.foam_manual!=null||p.labor_hours!=null||p.fabric.price_lfm!=null);
+ const manual=legacy.length?fold('Bisherige Testansätze',['Gespeicherte Positionswerte'],tabulate(['Position','Platte manuell','Schaum manuell','Arbeitszeit','Stoff-Testpreis'],legacy.map(p=>[p.seq,shown(p.plate_manual,'€'),shown(p.foam_manual,'€'),shown(p.labor_hours,'h'),shown(p.fabric.price_lfm,'€/lfm')]))):'';
+ return `<h1>Kalkulation</h1>${context()}${totalsPanel(o)}`+
+ fold('Grunddaten',[`${fresh} Platten neu · ${count-fresh} vorhanden`,`Schaum: ${names(foam)||'offen'}`,`Stoff: ${names(cloth)||'offen'}`],base+'<p>'+count+' Schnittteile · neue Platten '+shown(Freiraum.material(items).plate_area,'m²')+' geometrisch.</p>',!count||items.some(p=>foam(p)==='offen'||cloth(p)==='offen'||!p.execution))+
+ fabricSection(plans())+foamSection(items,qualities)+fleeceSection(o)+laborSection(o,records)+extrasSection(o)+manual;
+}
+function allPages(){return plans().flatMap(g=>{
+ if(g.fabric.mode!=='provided'&&g.previewOnly&&g.plan.status==='ok'&&!g.q.valid){
+   const proposal=Freiraum.quantities(g,g.plan,null);
+   if(proposal.valid)return Freiraum.pages(g.plan).map((page,index,list)=>({g:{...g,q:proposal},...page,last:index===list.length-1,proposal:true}));
+ }
+ return g.q.valid?Freiraum.pages(g.plan).map((page,index,list)=>({g,...page,last:index===list.length-1})): [{g,blocked:true}];});}
+function cutNavigation(){
+ return '<div class="actions"><button data-action="nav" data-view="summary">← Zusammenfassung</button></div>';
+}
+function cutView(){const pages=allPages();S.page=Math.max(0,Math.min(S.page,pages.length-1));const page=pages[S.page];if(!page)return `<div class="titleline"><h1>Zuschnitte</h1>${cutNavigation()}</div><button data-action="nav" data-view="plates">Platten</button><div class="empty">Noch kein Stoff erfasst.</div>`;const g=page.g;const legends=key=>[...new Set(g.items.map(p=>p[key]))].map(v=>fmt(v)).join(' / ');return `<div class="titleline"><div><h1>Zuschnitte · Stoffbahn · ${esc(g.fabric.name)}</h1><div class="muted">${esc(S.order.customer.name)} · ${esc(S.order.order_no||S.order.title)} · ${date(S.order.updated)}</div></div>${cutNavigation()}</div><section class="panel"><div class="panelbody">${variantControls(g,plans().findIndex(x=>x.key===g.key))}<div class="cut-links"><button data-action="nav" data-view="plates">Platten</button><button data-action="nav" data-view="calc">Kalkulation →</button></div></div>${page.blocked?`<div class="panelbody"><h2>Für diese Menge liegt kein verwendbarer Zuschnittplan vor.</h2>${warnings(g).map(m=>`<div class="notice error">${esc(m)}</div>`).join('')}<p>Der Materialbedarf kann in der Kalkulation bewusst manuell erfasst werden. Es wird kein scheinbar passender Zuschnitt außerhalb der Stoffbahn gezeichnet.</p></div>`:`<div class="diagramlayout"><div class="drawing">${page.proposal?'<p class="notice">Vorschau mit Vorschlagslänge. Die erfasste Menge ergibt für diese Anordnung keinen gültigen Zuschnitt.</p>':''}${draw(page)}</div><aside><div class="repeat"><strong>${page.repetitions}× ausführen</strong></div><p class="smalltext">${page.last&&g.q.reserve>0?fmt(g.q.reserve)+' cm Reserve einmal am Bahnende.':g.q.reserve===0?'Keine zusätzliche Endreserve.':'Endreserve auf der letzten Ansichtsseite dieses Stoffes.'}</p><section class="legend"><h3>Legende</h3><p><span class="sample plate"></span>Plattenfläche</p><p><span class="sample foam"></span>Schaum (${legends('foam_height')} cm)</p><p><span class="sample thickness"></span>Plattenstärke (${legends('plate_thickness')} cm)</p><p><span class="sample cut"></span>Stoffzugabe (${legends('allowance')} cm)</p><p><span class="sample green"></span>Verschnitt und Reserve</p></section><p class="smalltext muted">Geometrischer Zuschnitt ohne Muster-/Rapportabgleich oder Zuschläge für Sonderformen</p><p class="smalltext muted">${esc(g.plan.message)}</p></aside></div><div class="tablewrap"><table><thead><tr><th>Teil</th><th>Schnitt L × B</th><th>Platte L × B</th><th>Ausrichtung</th></tr></thead><tbody>${pieceRows(page)}</tbody></table></div>`}<div class="pager"><button data-action="page" data-delta="-1" ${S.page===0?'disabled':''}>← Zurück</button><span>Seite ${S.page+1} von ${pages.length}</span><button data-action="page" data-delta="1" ${S.page===pages.length-1?'disabled':''}>Weiter →</button></div></section>`;}
+function draw(page){const {g,row}=page;const scale=1.7,ox=92,oy=72,fw=g.fabric.width*scale;const reserve=page.last?g.q.reserve:0;const gap=reserve&&page.repetitions>1?20:0;const h=row.height*scale;const rh=reserve*scale;const vh=oy+h+gap+rh+45;const vw=ox+fw+70;const line=(a,b,c,d,dash='')=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}" stroke="#192327" stroke-width=".8" ${dash?`stroke-dasharray="${dash}"`:''}/>`;const text=(x,y,t,extra='')=>`<text x="${x}" y="${y}" fill="#192327" font-size="12" ${extra}>${esc(t)}</text>`;const rect=(x,y,w,l,fill,stroke='none',dash='')=>`<rect x="${x}" y="${y}" width="${Math.max(0,w)}" height="${Math.max(0,l)}" fill="${fill}" stroke="${stroke}" stroke-width=".8" ${dash?`stroke-dasharray="${dash}"`:''}/>`;const hdim=(x1,x2,y,t)=>line(x1,y,x2,y)+line(x1,y-3,x1,y+3)+line(x2,y-3,x2,y+3)+text((x1+x2)/2,y-6,t,'text-anchor="middle"');let svg=hdim(ox,ox+fw,23,fmt(g.fabric.width)+' cm Stoffbreite');svg+=line(ox-24,oy,ox-24,oy+h)+line(ox-28,oy,ox-20,oy)+line(ox-28,oy+h,ox-20,oy+h)+text(ox-32,oy+h/2,fmt(row.height)+' cm',`text-anchor="middle" transform="rotate(-90 ${ox-32} ${oy+h/2})"`);svg+=rect(ox,oy,fw,h,'#ddf0d7');const free=g.fabric.width-row.used;if(free>0)svg+=rect(ox+row.used*scale,oy,free*scale,h,'#ddf0d7');for(const p of row.pieces){const at=p.position;const x=ox+p.x*scale,py=oy+p.y*scale;const outer=(inset,fill,stroke,dash='')=>rect(x+inset*scale,py+inset*scale,(p.width-2*inset)*scale,(p.length-2*inset)*scale,fill,stroke,dash);svg+=rect(x,py,p.width*scale,p.length*scale,'white');const margin=Freiraum.cut(at).margin;svg+=outer(margin,'#c7e1f4');svg+=outer(at.allowance+at.plate_thickness,'none','#192327');svg+=outer(at.allowance,'none','#192327','1 1.8');svg+=outer(0,'none','#192327','6 2 1 2');svg+=hdim(x,x+p.width*scale,p.y?py+14:53,fmt(p.width)+' cm');const cx=x+p.width*scale/2,cy=py+p.length*scale/2;const plateW=(p.rotated?at.length:at.width)*scale;svg+=`<g><title>${esc(at.label||at.work)} · Position ${at.seq} · Platte ${fmt(at.length)} × ${fmt(at.width)} cm</title>${text(cx,cy-3,plateW>65?(at.label||at.work):'Position '+at.seq,'text-anchor="middle" font-weight="600"')}${plateW>65?text(cx,cy+13,fmt(at.length)+' × '+fmt(at.width)+' cm','text-anchor="middle"'):''}</g>`;}svg+=rect(ox,oy,fw,h,'none','#192327');if(free>0)svg+=text(ox+fw+7,oy+16,fmt(free)+' cm');if(reserve>0){const ry=oy+h+gap;if(gap)svg+=line(ox,oy+h+gap/2,ox+fw,oy+h+gap/2,'3 4');svg+=rect(ox,ry,fw,rh,'#ddf0d7','#192327');svg+=text(ox+fw/2,ry+rh/2,fmt(reserve)+' cm Reserve','text-anchor="middle" dominant-baseline="middle"');}return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${vw} ${vh}" role="img" aria-label="Maßstäblicher Zuschnitt: ${esc(g.fabric.name)}, ${page.repetitions} Ausführungen zu je ${fmt(row.height)} cm, ${fmt(g.q.reserve)} cm einmalige Endreserve."><title>Maßstäblicher Zuschnitt</title>${svg}</svg>`;}
+async function persist(synchronize=true){if(synchronize)syncHeader();S.order.keep_fields=[...new Set(S.order.keep_fields)];const saved=await api('/api/order',S.order);S.order=saved;S.orderDirty=false;const index=S.orders.findIndex(o=>o.id===saved.id);const short={...saved,steps:saved.items.length};if(index>=0)S.orders[index]=short;else S.orders.unshift(short);return saved;}
+function protectForm(){if(S.areaEntryDirty){toast('Arbeitsbereich anlegen oder die Bereichseingabe verwerfen.',true);return false;}if(document.querySelector('[data-unsaved="true"]')){toast('Die geänderte Stoffmenge bitte zuerst speichern.',true);return false;}if(S.formDirty){toast('Die Position hat ungespeicherte Angaben. Bitte mit „Neue Position“ oder „Übernehmen“ speichern oder verwerfen.',true);return false;}return true;}
+
+async function navigate(view){if(!protectForm())return;if(view==='measure'&&S.view==='order'){await persist();S.view='measure';render();return;}if(S.orderDirty&&S.order?.id)await persist();S.view=view;if(view==='cut')S.page=0;render();window.scrollTo(0,0);}
+function newOrder(demoMode=false){S.calcExpanded=new Set();S.order={...(demoMode?{}:{catalog_versions:clone(S.sources.versions)}),id:null,revision:0,customer_id:'',title:'',default_category:'Polsterungen',category:'',billing:'FA',customer_no:'',order_no:'',quote_no:'',remark:'',items:[],settings:clone(S.defaults),fabric_overrides:{},keep_fields:['allow_rotation','area_id','fabric.width','fabric.available_length'],work_areas:[],processing_status:'open',cut_choices:{}};S.activeArea=null;S.areaEntryDirty=false;S.draft=null;S.edit=null;S.formDirty=false;S.orderDirty=false;S.view='order';render();}
+
+async function take(){await saveCurrentPosition();S.draft=null;S.edit=null;S.formDirty=false;S.view='summary';render();window.scrollTo(0,0);toast('Position gespeichert. Positionserfassung beendet; der Angebotsstatus bleibt unverändert.');}
+
+function customerDialog(mode='new',customerId=null){
+  syncHeader();syncDraft();
+  const editing=mode==='edit', selected=editing?S.customers.find(c=>c.id===(customerId||S.order?.customer_id)):null;
+  S.customerEditing=selected?.id||null;S.customerFormDirty=false;
+  if(editing&&!selected){
+    $('customerDialog').innerHTML=`<div class="dialoghead"><h2 id="customerTitle">Kunde bearbeiten</h2><button data-action="close-dialog" data-dialog="customerDialog">Schließen</button></div><div class="dialogbody"><label for="customerEditSearch">Kunden suchen<input type="search" id="customerEditSearch" placeholder="Name oder Kundennummer"></label><label for="customerPicker">Kunde auswählen</label><select id="customerPicker"><option value="">Bitte auswählen</option>${S.customers.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></div><div class="dialogfooter"><button data-action="customer-load">Kunde laden</button></div>`;
+  }else{
+    const customer=selected||{};
+    $('customerDialog').innerHTML=`<div class="dialoghead"><h2 id="customerTitle">${editing?'Kunde bearbeiten':'Neuer Kunde'}</h2><button class="quiet small" data-action="close-dialog" data-dialog="customerDialog">Schließen</button></div><form id="customerForm"><div class="dialogbody"><div class="grid two">${[['name','Name *'],['number','Kundennummer'],['address','Adresse'],['phone','Telefon'],['email','E-Mail']].map(([key,label])=>`<label>${label}<input name="${key}" value="${esc(customer[key]||'')}" ${key==='name'?'required':''} ${key==='email'?'type="email"':''}></label>`).join('')}</div>${editing?'<div class="notice info">Änderungen gelten für die Kundenstammdaten und neue Angebote. Bereits gespeicherte Angebote behalten ihre bisherigen Kundendaten.</div>':''}<div id="customerError" class="notice error" hidden></div></div><div class="dialogfooter"><button type="submit" class="primary">${editing?'Kundendaten speichern':'Kunden anlegen'}</button></div></form>`;
+    $('customerForm').addEventListener('submit',e=>{
+      e.preventDefault();run(async()=>{try{
+        const raw=Object.fromEntries(new FormData(e.target));
+        const result=await api(editing?'/api/customer/update':'/api/customer',editing?{...raw,id:customer.id,revision:customer.revision}:raw);
+        if(editing)S.customers=S.customers.map(c=>c.id===result.id?result:c);else S.customers.push(result);
+        if(!editing&&S.order&&!S.order.id){S.order.customer_id=result.id;S.order.customer_no=result.number;S.orderDirty=true;}
+        S.customerFormDirty=false;$('customerDialog').close();render();toast(editing?'Kundenstammdaten gespeichert. Bestehende Angebotsdaten bleiben erhalten.':'Kunde angelegt.');
+      }catch(error){$('customerError').textContent=error.message;$('customerError').hidden=false;}});
+    });
+  }
+  if(!$('customerDialog').open)$('customerDialog').showModal();
+}
+function settingsDialog(){if(document.querySelector('[data-unsaved="true"]')){toast('Die geänderte Stoffmenge bitte zuerst speichern.',true);return;}syncDraft();syncHeader();const settings=clone(S.order?S.order.settings:S.defaults);S.settingsDraft=settings;S.settingsFormDirty=false;$('settingsDialog').innerHTML=`<div class="dialoghead"><div><h2 id="settingsTitle">Einstellungen</h2><div class="smalltext muted">${S.order?'Werte dieses Angebots':'Standardwerte für neue Angebote'}</div></div><button class="quiet small" data-action="close-dialog" data-dialog="settingsDialog">Schließen</button></div><div class="dialogbody"><p>Arbeitswerte werden aus der Arbeitsquelle übernommen. Der Vliesverschnitt bleibt manuell einstellbar.</p><div class="grid three">${[['vlies_waste','Vliesverschnitt (%)'],['variant_limit','Angezeigte Zuschnittvarianten (1–10)']].map(([key,label])=>`<label>${label}<input data-setting="${key}" inputmode="decimal" value="${esc(settings[key])}"></label>`).join('')}</div>${importBox()}${S.order?'<label class="checkline"><input type="checkbox" id="saveDefaults">Zusätzlich als Standard für neue Angebote speichern</label>':''}<div id="settingsError" class="notice error" hidden></div></div><div class="dialogfooter"><button data-action="settings-save" class="primary">Einstellungen speichern</button></div>`;$('settingsDialog').showModal();}
+async function saveSettings(){try{const s=clone(S.settingsDraft);document.querySelectorAll('[data-setting]').forEach(el=>{if(!el.value.trim())throw new Error('Bitte beide Einstellungswerte eingeben.');s[el.dataset.setting]=Freiraum.n(el.value);});document.querySelectorAll('[data-pauschale]').forEach(el=>s.pauschalen[Number(el.dataset.pauschale)][el.dataset.key]=el.dataset.key==='value'?(el.value===''?null:Freiraum.n(el.value)):el.value);document.querySelectorAll('[data-fabric-setting]').forEach(el=>s.fabrics[Number(el.dataset.fabricSetting)][el.dataset.key]=el.type==='checkbox'?el.checked:el.dataset.key==='name'?el.value:el.value===''&&el.dataset.key==='price_lfm'?null:Freiraum.n(el.value));for(const p of s.pauschalen)if(p.value!==null&&!Number.isFinite(p.value))throw new Error('Ungültiger Zahlenwert bei den Pauschalen.');for(const f of s.fabrics)for(const key of ['width','price_lfm','rapport_kett','rapport_schuss'])if(f[key]!==null&&!Number.isFinite(f[key]))throw new Error('Ungültiger Zahlenwert bei den Stoffartikeln.');for(const key of ['fa','far','vlies_waste'])if(!Number.isFinite(s[key]))throw new Error('Bitte gültige Zahlen für Stundensätze und Vliesverschnitt eingeben.');if(!Number.isInteger(s.variant_limit)||s.variant_limit<1||s.variant_limit>10)throw new Error('Variantenanzahl: ganze Zahl von 1 bis 10 eingeben.');const old=S.order?clone(S.order.settings):null;if(S.order){S.order.settings=s;if(S.order.id){try{await persist();}catch(e){S.order.settings=old;throw e;}}else S.orderDirty=true;}if(!S.order||$('saveDefaults')?.checked)S.defaults=await api('/api/settings',s);S.settingsFormDirty=false;$('settingsDialog').close();render();toast('Einstellungen gespeichert. Vorhandene Materialpositionen behalten ihre Werte.');}catch(e){$('settingsError').textContent=e.message;$('settingsError').hidden=false;}}
+async function demo(){let customer=S.customers.find(c=>c.name==='Musterkunde · Freiraum-Test');if(!customer){customer=await api('/api/customer',{name:'Musterkunde · Freiraum-Test',number:'TEST',address:'',phone:'',email:''});S.customers.push(customer);}newOrder();S.order.customer_id=customer.id;S.order.customer_no='TEST';const area={id:crypto.randomUUID(),name:'Referenzfall 160 cm',category:'Polsterungen',subcategory:'Sitzplatte glatt'};S.order.work_areas.push(area);S.activeArea=area.id;S.order.title='Testfall glatt · 2,88 / 3,00 lfm';S.order.order_no='TEST-1';S.order.remark='Synthetischer Testauftrag, keine echten Kundendaten.';for(const [i,label,length,width] of [[1,'Sitzbank',120,60],[2,'Sessel',60,45]]){const p=defaultDraft();Object.assign(p,{id:crypto.randomUUID(),area_id:S.activeArea,seq:i,label,length,width,foam_height:8,allowance:3,allow_rotation:false,quantity:2,labor_hours:null,foam_manual:null,plate_manual:null});p.fabric={...clone(articleList('fabric').find(f=>f.id==='farn')),width:160,rapport_kett:0,rapport_schuss:0,patterned:false,price_lfm:null,mode:'new',provided_ref:'',available_length:null};S.order.items.push(p);}const g=Freiraum.groupFabrics(S.order.items)[0];S.order.fabric_overrides[g.key]=3;await persist(false);S.view='cut';S.page=0;render();toast('Testauftrag mit 160 cm breitem Teststoff gespeichert.');}
+async function clickAction(action,el){if(await r2Action(action,el))return;switch(action){case'nav':return navigate(el.dataset.view);case'new':if(protectForm()){if(S.orderDirty&&S.order?.id)await persist();newOrder();}break;case'customer':customerDialog();break;case'customer-edit':await bootstrap();customerDialog('edit');break;case'customer-load':if(S.customerFormDirty&&!confirm('Ungespeicherte Kundeneingaben verwerfen?'))return;if(!$('customerPicker').value)throw new Error('Bitte einen Kunden auswählen.');await bootstrap();customerDialog('edit',$('customerPicker').value);break;case'new-position':await prepareNewPosition();break;case'open':if(!protectForm())return;if(S.orderDirty&&S.order?.id)await persist();S.order=await api('/api/order/'+el.dataset.id);await loadOrderBooks(S.order);previewChoices.clear();S.calcExpanded=new Set();S.view='order';S.orderDirty=false;S.formDirty=false;S.draft=null;S.edit=null;S.activeArea=null;render();break;case'save':case'save-open':if(!protectForm())return;await persist();toast('Angebot gespeichert.');if(action==='save-open')S.view='measure';render();break;case'take':await take();break;case'edit':if(!protectForm())return;if(S.view==='order'&&S.orderDirty)await persist();S.draft=clone(S.order.items.find(p=>p.id===el.dataset.id));S.edit=S.draft.id;S.view='measure';S.formDirty=false;render();window.scrollTo(0,0);break;case'cancel-edit':S.areaEntryDirty=false;S.draft=S.edit?clone(S.order.items.find(p=>p.id===S.edit)):carriedDraft(S.order.items.at(-1));S.formDirty=false;render();break;case'amount':{const pending=pendingAmounts(el.dataset.index);const groups=plans();const g=groups[Number(el.dataset.index)];const val=$('manual_'+el.dataset.index).value.trim();if(g.fabric.mode==='provided')return saveRoll(g,$('manual_'+el.dataset.index));
+ if(!g.chosen||g.plan.canonical!==g.chosen.canonical)throw new Error('Zuerst die gewünschte Variante speichern.');
+ if(!val||!Freiraum.quantities(g,g.chosen,val).valid)throw new Error('Die Bestellung muss den gespeicherten Schnittbedarf decken.');const old=clone(S.order.fabric_overrides);if(val==='')delete S.order.fabric_overrides[g.key];else S.order.fabric_overrides[g.key]=Freiraum.n(val);try{await persist();}catch(e){S.order.fabric_overrides=old;throw e;}S.amountKey=null;render();restoreAmounts(pending);toast('Verwendete Menge gespeichert.');break;}case'page':if(!protectForm())return;S.page+=Number(el.dataset.delta);render();break;case'demo':if(!protectForm())return;if(S.orderDirty&&S.order?.id)await persist();await demo();break;case'close-dialog':if(el.dataset.dialog==='settingsDialog'&&S.settingsFormDirty&&!confirm('Ungespeicherte Einstellungen verwerfen?'))return;S.settingsFormDirty=false;if(el.dataset.dialog==='customerDialog'&&S.customerFormDirty&&!confirm('Ungespeicherte Kundeneingaben verwerfen?'))return;S.customerFormDirty=false;$(el.dataset.dialog).close();break;case'settings-save':await saveSettings();break;}}
+function updatePositionControls(){for(const el of document.querySelectorAll('.searchpair'))el.classList.toggle('retained',!!el.querySelector('[data-keep]:checked'));if(S.view!=='measure')return;document.querySelectorAll('[data-action="take"]').forEach(b=>b.disabled=false);document.querySelectorAll('[data-action="cancel-edit"]').forEach(b=>b.disabled=!S.formDirty&&!S.areaEntryDirty);document.querySelectorAll('[data-keep]').forEach(el=>el.closest('.field')?.classList.toggle('is-retained',el.checked));const status=document.querySelector('.measuretitle .muted');if(status)status.textContent=S.edit?'Position '+S.draft.seq+' · '+(S.formDirty?'ungespeicherte Änderungen':'gespeichert'):'Neue Position · noch nicht gespeichert';}
+
+async function prepareNewPosition(){
+  if(S.areaEntryDirty)throw new Error('Den neuen Arbeitsbereich bitte zuerst anlegen oder verwerfen.');
+  await saveCurrentPosition();const previous=S.order.items.find(p=>p.id===S.edit);S.activeArea=previous?.area_id||S.activeArea;
+  S.draft=carriedDraft(previous);S.draft.area_id=(S.order.keep_fields.includes('area_id')&&S.activeArea)||'@polster';S.edit=null;S.formDirty=false;S.view='measure';render();$('p_length')?.focus();toast('Position gespeichert. Die nächste Position ist vorbereitet.');
+}
+
+const planCache=new Map(),previewChoices=new Map();
+let searchWorker=null;
+function startSearch(key,group){
+  try{if(!searchWorker){searchWorker=new Worker('./worker.js');searchWorker.onmessage=e=>{const {key,result,error}=e.data;planCache.set(key,error?{status:'error',variants:[],message:'Zuschnittsuche fehlgeschlagen: '+error}:result);if(['calc','cut'].includes(S.view)&&!document.querySelector('[data-unsaved="true"]'))render();};searchWorker.onerror=()=>{for(const [k,v]of planCache)if(v.status==='pending')planCache.set(k,{status:'error',variants:[],message:'Zuschnittsuche konnte nicht gestartet werden. Bitte Anwendung neu starten.'});searchWorker.terminate();searchWorker=null;if(['calc','cut'].includes(S.view))render();};}searchWorker.postMessage({key,group});}
+  catch(error){planCache.set(key,{status:'error',variants:[],message:'Hintergrundsuche nicht verfügbar: '+error.message});}
+}
+function offerRows(list){return list.length?`<div class="tablewrap"><table><thead><tr><th>Kunde / Angebot</th><th>Arbeitsbereiche</th><th>Angebotsnummer</th><th>Bearbeitung</th><th>Aufmaß / gespeichert</th><th></th></tr></thead><tbody>${list.map(o=>`<tr><td><a href="#angebot" data-action="open" data-id="${o.id}">${esc(o.customer.name)}</a><br><a href="#angebot" data-action="open" data-id="${o.id}">${esc(o.title)}</a></td><td>${o.work_areas?.length?esc(o.work_areas.map(a=>a.name+' · '+a.category).join(', ')):o.category?'Altbestand: '+esc(o.category):'Noch keine Bereiche'}</td><td>${esc(o.quote_no||'—')}</td><td>${o.processing_status==='completed'?'Abgeschlossen':'Offen'}</td><td>${o.steps} Positionen<br><small>${date(o.updated)}</small></td><td>${binButton('order',o.id,o.title)}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Keine passenden Angebote. Lege ein neues Angebot an oder ändere den Filter.</div>';}
+function filterOffers(){const query=($('offerSearch')?.value||'').toLocaleLowerCase('de');S.offerQuery=query;S.offerFilter=$('offerFilter')?.value||'all';const list=S.orders.filter(o=>S.offerFilter!=='open'||(o.processing_status||'open')==='open').filter(o=>[o.customer.name,o.title,o.quote_no].join(' ').toLocaleLowerCase('de').includes(query));$('offerRows').innerHTML=offerRows(list);document.querySelector('.homeview .panelhead span').textContent=list.length+' von '+S.orders.length;}
+function areaLabel(id){const a=S.order.work_areas.find(a=>a.id===id);return a?(a.name===a.category?'':a.name+' · ')+a.category+(a.subcategory?' / '+a.subcategory:''):'Altposition · Arbeitsbereich noch nicht zugeordnet';}
+async function saveCurrentPosition(){
+  if(S.areaEntryDirty)throw new Error('Arbeitsbereich zuerst anlegen oder verwerfen.');
+  if(S.edit&&!S.formDirty){if(S.orderDirty)await persist();return;}
+  const p=readPosition();if(p.area_id==='@polster')p.area_id=categoryArea();const area=S.order.work_areas.find(a=>a.id===p.area_id);
+  if(!area||area.category!=='Polsterungen'||area.subcategory!=='Sitzplatte glatt')throw new Error('Bitte einen Arbeitsbereich Polsterungen / Sitzplatte glatt auswählen oder anlegen.');
+  p.id=S.edit||crypto.randomUUID();p.seq=S.edit?S.draft.seq:Math.max(0,...S.order.items.map(v=>v.seq))+1;
+  const previous=clone(S.order),old=previous.items;
+  if(p.fabric.mode==='provided'){
+    const same=old.filter(x=>x.fabric.mode==='provided'&&(x.fabric.roll_id||x.fabric.id)===(p.fabric.roll_id||p.fabric.id));
+    if(same.some(x=>x.fabric.available_length!==p.fabric.available_length))changeRollLength(S.order,same[0].fabric,p.fabric.available_length);
+  }
+  if(S.edit)S.order.items=S.order.items.map(v=>v.id===S.edit?p:v);else S.order.items.push(p);
+  try{await persist();}catch(error){S.order=previous;throw error;}
+  S.draft=clone(S.order.items.find(v=>v.id===p.id));S.edit=p.id;S.formDirty=false;S.activeArea=p.area_id;
+}
+function pendingAmounts(except){
+ return [...document.querySelectorAll('[data-override][data-unsaved=true]')].filter(el=>el.dataset.override!==except).map(el=>[el.id,el.value]);
+}
+function restoreAmounts(entries){for(const [id,value] of entries){const input=$(id);if(input){input.value=value;input.dataset.unsaved='true';}}}
+function amountFields(g,index){
+ const q=g.committed;
+ const area=g.items.reduce((sum,p)=>{const c=Freiraum.cut(p);return sum+c.width*c.length*p.quantity/10000;},0);
+ const total=q.valid?q.selected*g.fabric.width/10000:null;
+ return `<div class="amountrow"><div class="derived">Schnittbedarf · gespeicherte Variante<br><b>${g.chosen?fmt(g.chosen.length/100,3)+' lfm':'Auswahl offen'}</b></div>${g.fabric.mode==='provided'?'Vorrat laut Position: '+fmt(g.fabric.available_length/100)+' lfm · '+fmt(g.fabric.width)+' cm breit':amountInput(g,index)}
+<small role="status">${g.fabric.mode==='provided'?'Vorrat aus der Position':q.manual?'Bestellung bestätigt':'Bestätigung der Bestellung fehlt' }</small></div><p>${q.manual?'Zuletzt gespeicherte Länge':'Keine manuelle Länge gespeichert · Vorschlag'} · ${fmt(q.selected===null?null:q.selected/100,3)} lfm${g.fabric.mode==='provided'?' · Vorrat '+fmt(g.q.available/100,5)+' lfm':''}</p>${q.shortage||q.exceeded?'<p class="notice error">Menge für den gespeicherten Zuschnitt ungültig. Bedarf und Vorrat prüfen.</p>':''}<p>Gesamtfläche ${square(total)} m² · Schnittfläche ${square(area)} m² · Verschnitt einschließlich Reserve ${square(total===null?null:total-area)} m²</p>`;
+}
+function variantControls(g,index){
+ const r=g.result;
+ if(r.status!=='ok')return `<p class="notice">${esc(r.message)}</p>${amountFields(g,index)}`;
+ const shown=r.variants.slice(0,S.order.settings.variant_limit??3);
+ return `<section class="variantbox"><h3>1 · Variante wählen und speichern</h3><div class="variantbuttons">${shown.map((v,i)=>`<button data-action="variant-preview" data-index="${index}" data-id="${v.id}" aria-pressed="${g.plan.canonical===v.canonical}">${i+1} · ${fmt(v.length/100,3)} lfm · ${v.aligned} bündig${g.chosen?.id===v.id?' · gespeichert':''}</button>`).join('')}<button data-action="variant-select" data-index="${index}">Markierte Variante speichern</button><button data-action="variant-saved" data-index="${index}" ${!g.chosen?'disabled':''}>Gespeicherte Variante anzeigen</button></div><p>${g.stale?'Gespeicherte Wahl passt nicht mehr zu den Schnittdaten. ':''}${g.previewOnly?'Vorschau · Variante ausdrücklich speichern':!g.committed.valid||!g.committed.manual?'Vorschau · Länge bestätigen':'Gespeicherter Zuschnittplan'} · ${fmt(g.plan.length/100,3)} lfm · ${esc(g.plan.message)}</p>${amountFields(g,index)}<details><summary>Suchumfang · ${r.found} praktische Varianten</summary>${esc(r.message)} ${r.attempts} Suchläufe · ${r.operations} Suchschritte.</details></section>`;
+}
+function plateEstimate(p,records) {
+ const side = Math.max(p.length,p.width);
+ const limits = records.filter(r => r.sheet === 'Platten').sort((a,b)=>(a.limit??Infinity)-(b.limit??Infinity));
+ const size = limits.find(r=>r.limit===null || side<=r.limit);
+ const rateName = p.billing === 'FA' ? 'facharbeiter' : 'facharbeiter regie';
+ const rate = records.find(r=>r.sheet==='Stundensätze' && r.name.toLocaleLowerCase('de')===rateName);
+ if (!size || !rate) return null;
+ return {size:size.name,hours:size.value,rate:rate.value,amount:p.quantity*size.value*rate.value};
+}
+function plateGroups(items){
+ const groups=new Map();
+ for(const p of items){
+   const key=JSON.stringify([p.length,p.width,p.plate_thickness]);
+   if(!groups.has(key)) groups.set(key,{length:p.length,width:p.width,thickness:p.plate_thickness,quantity:0,items:[]});
+   const group=groups.get(key);
+   group.quantity+=p.quantity;
+   group.items.push(p);
+ }
+ return [...groups.values()];
+}
+function platesView(){
+ const groups=plateGroups(S.order.items);
+ const longest=Math.max(1,...groups.flatMap(p=>[p.length,p.width]));
+ const cards=groups.map(g=>{
+   const title=`${g.quantity} × ${fmt(g.length)} × ${fmt(g.width)} cm`;
+   const refs=g.items.map(p=>`${posLink(p,'Position '+p.seq)} · ${p.quantity} Stück`).join(' / ');
+   return `<section class="panel"><div class="panelhead"><h2>${title}</h2></div><div class="panelbody">
+   <p>Stärke <b>${fmt(g.thickness)} cm</b></p>
+   <svg class="plate-image" viewBox="0 0 370 330" role="img" aria-label="${title} · Stärke ${fmt(g.thickness)} cm">
+   <g transform="translate(75 58)"><rect width="${g.length*240/longest}" height="${g.width*240/longest}" fill="#e9eef2" stroke="#294351"/>
+   <g stroke="#294351" fill="none"><path d="M0 -24v12m0 -6h${g.length*240/longest}m0 -6v12"/><path d="M-24 0h12m-6 0v${g.width*240/longest}m-6 0h12"/></g>
+   <text text-anchor="middle" x="${g.length*120/longest}" y="-28">${fmt(g.length)} cm</text><text text-anchor="middle" transform="translate(-29 ${g.width*120/longest}) rotate(-90)">${fmt(g.width)} cm</text></g></svg>
+   <div>${refs}</div></div></section>`;
+ }).join('');
+ return `<div class="titleline"><h1>Zuschnitte · Platten</h1><div class="actions"><button data-action="nav" data-view="summary">← Zusammenfassung</button>
+ <button data-action="nav" data-view="cut">Stoffbahnen</button></div></div>${context()}
+ <p>Legende · graue Fläche: Platte · Maßlinien: Länge und Breite in cm · gleicher Maßstab.</p><div class="plate-grid">${cards||'Keine Platten erfasst.'}</div>`;
+}
+function workVersion(order){
+ return order.catalog_versions?.work || order.extra_work_version;
+}
+function services(version){
+ return (bookCache.get(version)||[]).filter(r=>r.sheet==='Pauschalen'||r.sheet==='Zusätze');
+}
+function positionExtrasDialog(){
+ syncDraft();
+ const draft=S.draft, existing=draft.position_services;
+ const version=existing?.version||workVersion(S.order)||S.sources.versions.work;
+ const rows=services(version);
+ const dlg=$('positionServices');
+ dlg.innerHTML=`<form><div class="dialoghead"><h2>Extras dieser Position</h2></div><div class="dialogbody">
+ <p>Jede Auswahl gilt einmal für diese Position. ${version?'Arbeitsquelle '+esc(version.slice(5,17))+'.':'Angaben offen · Arbeitsquelle fehlt.'}</p>
+ ${['Pauschalen','Zusätze'].map(sheet=>`<fieldset><legend>${sheet}</legend>${rows.map((row,i)=>row.sheet!==sheet?'':`<label class="service-choice"><input type="checkbox" value="${i}" ${existing?.indices.includes(i)?'checked':''}>
+ ${esc(row.name)} · ${fmt(row.value)} ${sheet==='Pauschalen'?'h':'€'}</label>`).join('')}</fieldset>`).join('')}</div><div class="dialogfooter"><button type="button" id="cancelServices">Abbrechen</button><button class="primary" ${!version?'disabled':''}>Auswahl übernehmen</button></div></form>`;
+ dlg.querySelector('form').onsubmit=e=>{
+   e.preventDefault();
+   const indices=[...dlg.querySelectorAll('input:checked')].map(el=>Number(el.value));
+   if(JSON.stringify(indices)!==JSON.stringify(existing?.indices||[])){
+     if(indices.length) draft.position_services={version,indices}; else delete draft.position_services;
+     S.formDirty=true;
+   }
+   dlg.close();render();
+ };
+ $('cancelServices').onclick=()=>dlg.close();
+ dlg.showModal();
+}
+async function attachWork(){
+ if(!protectForm())return;
+ const id=S.sources.versions.work;
+ if(!id||workVersion(S.order))return;
+ if(!confirm('Diesen Arbeitsquellenstand für Plattenarbeit und neue Auftragsextras im Angebot speichern? Bisherige manuelle Extras bleiben separat erhalten.'))return;
+ S.order.extra_work_version=id;
+ try{await persist(false);}catch(e){delete S.order.extra_work_version;throw e;}
+ render();
+}
+async function loadOrderBooks(order){
+ await loadBooks({...order.catalog_versions,supplement:order.extra_work_version});
+ await loadBooks([...new Set(order.items.map(p=>p.position_services?.version).filter(Boolean))]);
+}
+async function r2Action(action,el){if(await extraAction(action,el))return true;switch(action){
+ case 'area-add':{if(!protectFormExceptArea())return;const name=$('areaName').value.trim();if(!name)throw new Error('Bereichsname fehlt.');const category=$('areaCategory').value;const area={id:crypto.randomUUID(),name,category,subcategory:category==='Polsterungen'?'Sitzplatte glatt':''};const old=clone(S.order.work_areas);S.order.work_areas.push(area);try{await persist();}catch(error){S.order.work_areas=old;throw error;}S.activeArea=area.id;S.areaEntryDirty=false;S.draft=carriedDraft(S.order.items.at(-1));S.draft.area_id=area.id;S.edit=null;S.formDirty=false;render();toast('Arbeitsbereich gespeichert.');break;}
+ case 'area-discard':S.areaEntryDirty=false;render();break;
+ case 'catalog-refresh':{syncDraft();const f=articleList('fabric').find(f=>f.id===S.draft.fabric.id);if(!f)throw new Error('Artikel ist in diesem Angebot nicht vorhanden.');S.draft.fabric={...snapshot(f),mode:'new',provided_ref:'',available_length:null};S.formDirty=true;render();break;}
+ case 'variant-saved':el.dataset.id=plans()[Number(el.dataset.index)].chosen?.id;action='variant-preview';
+ case 'variant-preview':case 'variant-select':case 'variant-view':{if(!protectForm())return;const g=plans()[Number(el.dataset.index)];if(action==='variant-preview'){previewChoices.set(g.input,el.dataset.id);S.page=Math.max(0,allPages().findIndex(p=>p.g.key===g.key));render();}else if(action==='variant-view'){S.view='cut';S.page=allPages().findIndex(p=>p.g.key===g.key);render();}else{const old=clone(S.order.cut_choices),oldAmounts=clone(S.order.fabric_overrides);
+ if(g.chosen?.canonical!==g.plan.canonical&&g.fabric.mode==='new')delete S.order.fabric_overrides[g.key];
+ S.order.cut_choices[g.key]={input_key:g.input,id:g.plan.id,canonical:g.plan.canonical};try{await persist();}catch(error){S.order.cut_choices=old;S.order.fabric_overrides=oldAmounts;throw error;}render();toast('Variantenwahl gespeichert.');}break;}
+ case 'demo180':await demo180();break;
+ default:return false;
+ }return true;}
+function protectFormExceptArea(){const was=S.areaEntryDirty;S.areaEntryDirty=false;const ok=protectForm();S.areaEntryDirty=was;return ok;}
+async function demo180(){if(!protectForm())return;if(S.orderDirty&&S.order?.id)await persist();let customer=S.customers.find(c=>c.name==='Musterkunde · Freiraum-Test');if(!customer){customer=await api('/api/customer',{name:'Musterkunde · Freiraum-Test',number:'TEST',address:'',phone:'',email:''});S.customers.push(customer);}newOrder();S.order.customer_id=customer.id;S.order.title='Testfall 180 cm · 2,80 lfm';S.order.quote_no='TEST-180';const area={id:crypto.randomUUID(),category:'Polsterungen',subcategory:'Sitzplatte glatt',name:'Zuschnittprüfung 180 cm'};S.order.work_areas.push(area);S.activeArea=area.id;for(const [i,label,length,width,quantity]of[[1,'Groß',140,80,3],[2,'Quadrat',76,76,1],[3,'Klein',61,76,1]]){const p=defaultDraft();Object.assign(p,{id:crypto.randomUUID(),area_id:S.activeArea,seq:i,label,length:length-2,width:width-2,quantity,plate_thickness:0,foam_height:0,allowance:1,plate_mode:'existing',foam_mode:'existing',foam_article:'',allow_rotation:true,labor_hours:null,foam_manual:null,plate_manual:null});p.fabric={...p.fabric,...snapshot(articleList('fabric')[0]),width:180,name:'Teststoff 180 cm'};S.order.items.push(p);}await persist(false);S.view='cut';S.page=0;render();toast('Synthetischer 180-cm-Testfall gespeichert.');}
+
+document.addEventListener('click',e=>{const el=e.target.closest('[data-action]');if(el?.tagName==='A')e.preventDefault();if(el&&!el.disabled)run(()=>clickAction(el.dataset.action,el));});
+document.addEventListener('input',e=>{if(e.target.closest('#settingsDialog'))S.settingsFormDirty=true;if(e.target.id==='clients'){S.clientQuery=e.target.value;$('clientRows').innerHTML=clientRows();if(S.clientQuery)$('clientRows').parentElement.open=true;return;}if(e.target.id==='offerSearch'){filterOffers();return;}if(e.target.matches('[data-area-entry]'))S.areaEntryDirty=true;if(e.target.id==='customerEditSearch'){const q=e.target.value.toLocaleLowerCase('de');$('customerPicker').innerHTML='<option value="">Bitte auswählen</option>'+S.customers.filter(c=>[c.name,c.number].join(' ').toLocaleLowerCase('de').includes(q)).map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('');}if(e.target.closest('#customerForm')&&e.target.hasAttribute('name'))S.customerFormDirty=true;if(e.target.id==='customerSearch'){const selected=S.order.customer_id;const query=e.target.value.toLocaleLowerCase('de');const options=S.customers.filter(c=>c.id===selected||c.name.toLocaleLowerCase('de').includes(query));const selector=document.querySelector('[data-header="customer_id"]');selector.innerHTML='<option value="">Bitte auswählen</option>'+options.map(c=>`<option value="${esc(c.id)}" ${c.id===selected?'selected':''}>${esc(c.name)}</option>`).join('');}if(e.target.matches('[data-p]')){syncDraft();S.formDirty=true;updatePreview();updatePositionControls();}if(e.target.matches('[data-header]')){syncHeader();S.orderDirty=true;}if(e.target.matches('[data-override]')){const input=e.target;const prev=input.defaultValue;const changed=input.value.trim()!==prev.trim()&&(input.value.trim()===''||prev.trim()===''||Freiraum.n(input.value)!==Freiraum.n(prev));if(changed)input.dataset.unsaved='true';else delete input.dataset.unsaved;const status=input.closest('.amountrow')?.querySelector('[role=status]');if(status)status.textContent=changed?'Änderung ungespeichert':prev?'Länge gespeichert':'Noch keine manuelle Länge';}});
+document.addEventListener('change',e=>{const el=e.target;if(el.closest('#settingsDialog'))S.settingsFormDirty=true;if(el.id==='offerFilter'){filterOffers();return;}if(el.id==='areaCategory')S.areaEntryDirty=true;if(el.dataset.p==='area_id'){const a=S.order.work_areas.find(a=>a.id===el.value);if(a&&a.category!=='Polsterungen'&&(S.formDirty||S.edit)){el.value=S.draft.area_id||'';toast('Die aktuelle Position zuerst speichern oder verwerfen. Ein anderer Bereich darf ihre Angaben nicht verdecken.',true);return;}syncDraft();S.activeArea=el.value||null;if(S.edit||a?.category==='Polsterungen'||el.value==='@polster')S.formDirty=true;render();return;}if(el.matches('[data-keep]')){const key=el.dataset.keep;S.order.keep_fields=el.checked?[...new Set([...S.order.keep_fields,key])]:S.order.keep_fields.filter(k=>k!==key);S.orderDirty=true;updatePositionControls();}if(el.matches('[data-p]')){syncDraft();S.formDirty=true;if(el.dataset.p==='fabric.pattern_status'){S.draft.fabric.patterned=el.value==='pattern';render();return;}if(el.dataset.p==='fabric.patterned'){ render(); }else if(el.dataset.p==='fabric.id'){const selected=articleList('fabric').find(f=>f.id===el.value);S.draft.fabric={...snapshot(selected||emptyFabric()),mode:'new',provided_ref:'',available_length:''};render();}else if(el.dataset.p==='fabric.mode'){if(S.draft.fabric.mode==='new')S.draft.fabric={...snapshot(emptyFabric()),mode:'new',provided_ref:'',available_length:''};else{S.draft.fabric={mode:'provided',width:'',available_length:'',provided_ref:'',rapport_kett:0,rapport_schuss:0,patterned:false,pattern_status:'unknown'};for(const k of ['width','available_length'])if(S.order.keep_fields.includes('fabric.'+k)&&S.draft.provided_defaults)S.draft.fabric[k]=S.draft.provided_defaults[k];S.draft.fabric.id='provided:';S.draft.fabric.roll_id=crypto.randomUUID();S.draft.fabric.name='Bereitgestellter Stoff';S.draft.fabric.price_lfm=null;}render();}else{updateVisibility();updatePreview();updatePositionControls();}}if(el.matches('[data-header="billing"]')&&S.draft&&!S.edit&&!S.formDirty)S.draft.billing=S.order.billing;if(el.matches('[data-header="customer_id"]')){S.order.customer_no=S.customers.find(c=>c.id===el.value)?.number||'';const input=document.querySelector('[data-header="customer_no"]');if(input)input.value=S.order.customer_no;render();}});
+async function goHome(){if(!protectForm())return;if(S.orderDirty&&S.order&&!S.order.id&&!confirm('Nicht gespeicherten Angebotsentwurf verwerfen?'))return;if(S.orderDirty&&S.order?.id)await persist();S.view='home';S.order=null;S.draft=null;S.formDirty=false;S.orderDirty=false;await bootstrap();render();}
+$('homebutton').addEventListener('click',()=>run(goHome));
+$('settingsbutton').addEventListener('click',()=>run(openTransfer));
+$('stopbutton').addEventListener('click',()=>run(async()=>{if(!protectForm())return;if(document.querySelector('[data-unsaved="true"]'))throw new Error('Die geänderte Stoffmenge bitte zuerst speichern.');if(S.orderDirty&&S.order&&!S.order.id&&!confirm('Ungespeicherten Angebotsentwurf verwerfen?'))return;if(S.orderDirty&&S.order?.id)await persist();searchWorker?.terminate();await api('/api/shutdown',{});$('maincontent').innerHTML='<section class="panel"><div class="panelbody"><h1>Freiraum wurde beendet.</h1><p>Die gespeicherten Angebote bleiben lokal erhalten. Dieses Fenster kann geschlossen werden.</p></div></section>';$('nav').innerHTML='';document.querySelectorAll('header button').forEach(b=>b.disabled=true);}));
+window.addEventListener('beforeunload',e=>{if(S.settingsFormDirty||S.areaEntryDirty||S.customerFormDirty||S.formDirty||S.orderDirty||document.querySelector('[data-unsaved="true"]')){e.preventDefault();e.returnValue='';}});
+document.addEventListener('keydown',e=>{if(S.view==='cut'&&!e.target.matches('input,textarea,select')&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();if(!protectForm())return;S.page=Math.max(0,Math.min(allPages().length-1,S.page+(e.key==='ArrowRight'?1:-1)));render();}});
+$('settingsDialog').addEventListener('cancel',e=>{if(S.settingsFormDirty){e.preventDefault();toast('Ungespeicherte Einstellungen. Bitte speichern oder über Schließen bewusst verwerfen.',true);}});
+$('customerDialog').addEventListener('cancel',e=>{if(S.customerFormDirty){e.preventDefault();toast('Ungespeicherte Kundeneingaben. Bitte speichern oder über Schließen bewusst verwerfen.',true);}});
+function binButton(kind,id,name){
+ return `<button data-action="recycle" data-kind="${kind}" data-id="${esc(id)}" data-name="${esc(name)}" aria-label="${esc(name)} löschen" title="${esc(name)} löschen">🗑</button>`;
+}
+function binView(){
+ const groups=[['order','Gelöschte Angebote'],['customer','Gelöschte Kunden']];
+ return '<h1>Papierkorb</h1>'+groups.map(([kind,title])=>`<section class="panel"><div class="panelhead"><h2>${title}</h2></div>${S.trash.filter(r=>r.kind===kind).map(r=>`<div class="panelbody"><strong>${esc(r.name)}</strong><p>Verbindungen: ${r.linked.map(esc).join(', ')||'keine'}</p><button data-action="restore" data-kind="${kind}" data-id="${esc(r.id)}">Wiederherstellen</button></div>`).join('')||'<p class="panelbody">Keine Einträge.</p>'}</section>`).join('');
+}
+function categoryArea(){
+ let area=S.order.work_areas.find(a=>a.id===S.order.category_area);
+ if(!area){area={id:crypto.randomUUID(),name:'Polsterungen',category:'Polsterungen',subcategory:'Sitzplatte glatt'};S.order.work_areas.push(area);S.order.category_area=area.id;}
+ return area.id;
+}
+function areaChooser(){
+ const p=S.draft;
+ return '<section class="panelbody areahead">'+field('Arbeitsbereich','area_id',p.area_id||'',{keep:true,options:[['','Bitte wählen'],...(p.area_id && p.area_id===S.order.category_area?[]:[['@polster','Polsterungen']]),...S.order.work_areas.filter(a=>a.id!==S.order.category_area||p.area_id===a.id).map(a=>[a.id,a.category==='Polsterungen'?(a.name && a.name!==a.category?a.name+' · '+a.category:a.category):areaLabel(a.id)])]})+field('Abrechnung','billing',p.billing,{options:[['FA','Facharbeiter (FA)'],['FaR','Facharbeiter Regie (FaR)']]})+'</section>';
+}
+function catalogDisplay(p){
+ const f=p.fabric;
+ if (!f.id) return '';
+ const article=articleList('fabric').find(a=>a.id===f.id);
+ const changed=article&&['width','price_lfm','patterned','rapport_kett','rapport_schuss','name'].some(k=>article[k]!==((k==='rapport_kett'?f.source_kett:k==='rapport_schuss'?f.source_schuss:undefined)??f[k]));
+ return `<div class="catalogsnapshot full">${[f.supplier,f.collection,f.cloth,f.color].filter(Boolean).map(esc).join(' · ')} · EK netto ${esc(f.net_ek||'offen')} · VK brutto ${esc(f.gross_vk||'offen')} · ${statusOf(f)==='plain'?'ohne Muster':statusOf(f)==='unknown'?'Musterstatus offen':'mit Muster'} · Breite <b>${fmt(f.width)} cm</b> · VK <b>${f.price_lfm==null?'offen':fmt(f.price_lfm)+' EUR/lfm'}</b>${changed?`<details><summary>Artikel im Angebot geändert</summary>Aktuell ${fmt(article.width)} cm · VK ${fmt(article.price_lfm)}. <button data-action="catalog-refresh">Aktuellen Artikelstand übernehmen</button></details>`:''}</div>`;
+}
+function suppliedPicker(p){
+ if(p.fabric.mode!=='provided')return '';
+ const rolls=new Map(S.order.items.filter(x=>x.fabric.mode==='provided').map(x=>[x.fabric.roll_id||x.fabric.id,x.fabric]));
+ return `<label>Stoffbahn auswählen<select id="rollPicker"><option value="">Neue eigene Bahn</option>${[...rolls].map(([id,f],i)=>`<option value="${esc(id)}" ${(p.fabric.roll_id||p.fabric.id)===id?'selected':''}>Bahn ${i+1} · ${esc(f.name)} · ${fmt(f.width)} cm · ${fmt(f.available_length/100,5)} lfm</option>`).join('')}</select></label>`;
+}
+async function extraAction(action,el){
+ if (action === 'choose-position') {
+   const positions = el.dataset.steps.split(',').map(n=>S.order.items.find(p=>p.seq===Number(n)));
+   const dialog = $('positionChooser');
+   dialog.innerHTML = '<div class="dialogbody"><h2 id="chooserTitle">Originalposition auswählen</h2>'+
+     positions.map(p=>'<p>'+posLink(p)+'</p>').join('')+'<button data-action="close-dialog" data-dialog="positionChooser">Schließen</button></div>';
+   dialog.showModal();
+   return true;
+ }
+ if (action === 'edit' && $('positionChooser').open) $('positionChooser').close();
+ if (action === 'import-book') {
+   const k = el.dataset.kind;
+   const status = $('srcStatus_'+k);
+   status.textContent = 'Import läuft …';
+   try {
+     S.sources = await api('/api/catalog/import',{kind:k,folder:$('path_'+k).value});
+     const attempt = S.sources.attempt;
+     status.textContent = date(attempt.stamp)+' · '+attempt.result;
+     await loadBooks(S.sources.versions);
+   } catch(e) {
+     status.textContent = e.message + (S.sources.versions[k]?' Der letzte gültige Stand bleibt verfügbar.':'');
+     S.sources = (await api('/api/bootstrap')).sources;
+   }
+   $('importlog').innerHTML = importHistory();
+   return true;
+ }
+ if(action==='save-discount'){if(document.querySelector('[data-override][data-unsaved=true]'))throw new Error('Zuerst die Mengenänderung speichern.');await saveDiscount();return true;}
+ if($('billDiscount')?.dataset.unsaved==='true')throw new Error('Rabatt zuerst speichern oder Eingabe zurücksetzen.');
+ if(action==='add-extra'){addExtrasDialog();return true;}
+ if(action==='remove-service'){await removeService(el);return true;}
+ if(action==='position-services'){positionExtrasDialog();return true;}
+ if(action==='attach-work'){await attachWork();return true;}
+ if(action==='edit-supplement'){if(protectForm())calcDialog('supplement',Number(el.dataset.index));return true;}
+ if(action==='edit-amount'){if(!protectForm())return true;S.amountKey=plans()[Number(el.dataset.index)].key;render();$('manual_'+el.dataset.index)?.focus();return true;}
+ if(action==='edit-time'||action==='edit-extra'){if(!protectForm())return true;calcDialog(action==='edit-time'?'time':'extra',Number(el.dataset.index));return true;}
+ if(['recycle','restore'].includes(action)){
+  if(!protectForm())return true;
+  if(action!=='restore'&&!confirm(el.dataset.name+(action==='purge'?' endgültig löschen?':' in den Papierkorb verschieben?')))return true;
+  await api('/api/recycle',{action:action==='recycle'?'remove':action,kind:el.dataset.kind,id:el.dataset.id,confirm:action==='purge'?el.dataset.id:null});
+  await bootstrap();render();return true;
+ }
+ if(action==='client-link'){customerDialog('edit',el.dataset.id);return true;}
+ if(action==='back-offers'){await goHome();return true;}
+ if(action==='bin'){S.view='bin';render();return true;}
+ if(action==='discard-header'){if(S.order.id){S.order=await api('/api/order/'+S.order.id);S.orderDirty=false;render();}else newOrder();return true;}
+ if(action==='change-customer'){
+  const old=S.order.customer;const dialog=$('customerDialog');
+  dialog.innerHTML=`<div class="dialogbody"><h2>Kunde ändern</h2><p>Bisher: ${esc(old.name)}</p><label>Kunden suchen<input type="search" id="customerEditSearch"></label><label>Neuer Kunde<select id="customerPicker">${S.customers.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><button data-action="confirm-customer">Auswahl übernehmen</button><button data-action="close-dialog" data-dialog="customerDialog">Abbrechen</button></div>`;dialog.showModal();return true;
+ }
+ if(action==='confirm-customer'){
+  const c=S.customers.find(c=>c.id===$('customerPicker').value);
+  if(!c||!confirm('Kunde von '+S.order.customer.name+' zu '+c.name+' ändern?'))return true;
+  const old=clone(S.order);S.order.customer_id=c.id;S.order.customer_no=c.number;S.order.confirm_customer=c.id;
+  try{await persist(false);}catch(e){S.order=old;throw e;}
+  $('customerDialog').close();render();return true;
+ }
+ return false;
+}
+document.addEventListener('change',e=>{
+ const el=e.target;if(el.id==='rollPicker'){
+  syncDraft();const f=S.order.items.find(p=>(p.fabric.roll_id||p.fabric.id)===el.value)?.fabric;
+  if(f)S.draft.fabric=clone(f);else Object.assign(S.draft.fabric,{id:'provided:',roll_id:crypto.randomUUID(),provided_ref:'',patterned:false,pattern_status:'unknown',rapport_kett:0,rapport_schuss:0});
+  S.formDirty=true;render();
+ }
+ if(el.dataset.p==='allow_rotation'){
+ const f=S.draft.fabric;
+ if(!el.checked&&statusOf(f)==='plain')toast('Ohne Drehen sind weniger Varianten möglich. Der Verbrauch kann steigen.');
+ }
+},true);
+function markProblems(){
+ const wrong=[];
+ if(S.view==='order'){if(!S.order.title.trim())wrong.push('h_title');if(!S.order.customer_id)wrong.push('h_customer_id');}
+ if(S.view==='measure'){
+ const ranges={length:[.1,10000],width:[.1,1000],quantity:[1,1000],plate_thickness:[0,100],foam_height:[0,200],allowance:[1,10],fabric_width:[.1,1000],fabric_available_length:[.001,1000]};
+ for(const [key,[lo,hi]] of Object.entries(ranges)){const el=$('p_'+key);if(!el||!el.offsetWidth)continue;const v=Freiraum.n(el.value);if(!el.value.trim()||!Number.isFinite(v)||v<lo||v>hi||(key==='quantity'&&!Number.isInteger(v)))wrong.push(el.id);}
+ for(const id of ['p_area_id','p_work','p_fabric_id','p_fabric_provided_ref']){const el=$(id);if(el&&el.offsetWidth&&!el.value.trim())wrong.push(id);}
+ }
+ for(const id of wrong)$(id)?.setAttribute('aria-invalid','true');$(wrong[0])?.focus();
+}
+document.addEventListener('input',e=>{if(e.target.hasAttribute('aria-invalid')){e.target.removeAttribute('aria-invalid');markProblems();}});
+
+
+document.addEventListener('DOMContentLoaded',()=>run(async()=>{await bootstrap();render();await offlineCheck();}));
