@@ -1,0 +1,98 @@
+.roomsview .room-row,.roomsview .room-tabs{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.roomsview .room-title,.roomsview .room-picker,.roomsview .floor-caption,.roomsview .room-door .room-row{justify-content:space-between}
+.roomsview .room-title h1{margin:0 0 4px}
+.roomsview .room-picker{margin:16px 0;align-items:end}
+.roomsview .room-picker label{flex:1 1 170px;min-width:0}
+.roomsview input,.roomsview select,.roomsview button{min-height:44px;font-size:16px}
+.roomsview .room-layout{display:grid;grid-template-columns:minmax(0,1fr) 350px;gap:16px;align-items:start}
+.roomsview .room-work{min-width:0;padding:15px}
+.roomsview .room-tools{gap:7px}
+.roomsview .room-tools select{max-width:142px}
+.roomsview #sketchNote,.roomsview p,.roomsview .floor-caption,.roomsview .room-math{margin:10px 0;line-height:1.4}
+.roomsview .floor-msg{color:#913319;font-weight:600}
+.roomsview #floorBoard{display:block;width:100%;max-height:65vh;border:1px solid #b4c9d3;border-radius:8px;background:white;touch-action:manipulation;cursor:crosshair;user-select:none}
+.roomsview #floorBoard text{pointer-events:none}
+.roomsview .room-work h2{font-size:19px;margin:16px 0 7px}
+.roomsview .room-tabs button{flex:1}
+.roomsview .room-tabs [aria-pressed=true]{background:#193d50;color:white}
+.roomsview .room-wall-list .room-row{margin:6px 0;flex-wrap:nowrap}
+.roomsview .wall-choice{flex:1;text-align:left;padding:6px 8px;font-size:15px}
+.roomsview .wall-active .wall-choice{background:#dcedfa;border-color:#287799}
+.roomsview .room-wall-list input{width:110px}
+.roomsview input[aria-invalid=true]{border:2px solid #b55b36;background:#fff8f3}
+.roomsview .room-door{padding:13px 0;border-top:1px solid #b6cad3}
+.roomsview .room-door select,.roomsview .room-door input{width:100%;min-width:0}
+.roomsview .room-door .room-row,.roomsview #doorWall{margin-bottom:9px}
+.roomsview .room-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin:10px 0}
+.roomsview .room-results{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid #c4d8e3;border-radius:8px;background:#eef6fa}
+.roomsview .room-results div{display:grid;gap:4px;padding:12px;overflow-wrap:anywhere}
+.roomsview .room-results strong{font-size:19px}
+.roomsview .room-math,.roomsview .floor-caption span{color:#435c68;font-size:14px}
+#backupChoice{overflow-wrap:anywhere}
+#backupFeedback{white-space:pre-line}
+@media(max-width:1000px){
+ .roomsview .room-layout{grid-template-columns:1fr;gap:8px}
+ .roomsview .room-wall-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}
+ .roomsview .room-tools{justify-content:center}
+ .roomsview #floorBoard{max-height:46vh}
+}
+@media(max-width:700px){
+ .roomsview .room-wall-list{grid-template-columns:1fr}
+ .roomsview .room-results{grid-template-columns:1fr}
+ .roomsview .room-results div{display:flex;justify-content:space-between}
+ .roomsview .room-work{padding:10px}
+}
+
+.roomsview details[data-fold]{padding:0 9px 8px;margin:7px 0;border:1px solid #bdced6;border-radius:8px;min-width:0}
+.roomsview details[data-fold]:not([open]){padding-bottom:0}
+.roomsview details[data-fold] summary{min-height:44px;padding:11px 0;cursor:pointer;font-weight:600;overflow-wrap:anywhere;line-height:1.4}
+.roomsview details.wall-active{box-shadow:inset 4px 0 #086196;background:#edf7fe}
+.roomsview details.wall-active summary{color:#075580}
+.roomsview .room-wall-list .room-row{align-items:end;flex-wrap:wrap}
+.roomsview .room-wall-list .room-row button{font-size:14px;padding:5px 9px}
+.roomsview .room-wall-list input[readonly]{background:#e0e9ef}
+.roomsview .balance{font-variant-numeric:tabular-nums;font-weight:600}
+.roomsview [data-room-action="measures"][aria-pressed=true]{background:#193d50;color:#fff}
+.roomsview .room-wall-list{align-items:start}
+.roomsview .room-door .room-row{margin-top:8px}
+@media(min-width:1001px){.roomsview .room-layout>aside{position:sticky;top:10px;max-height:85vh;overflow:auto}}
+@media(max-width:1000px){.roomsview .room-wall-list{max-height:42vh;overflow:auto}}
+
+.roomsview #wallLocator{display:none}
+.roomsview #floorRefs:not(:empty):before{content:'Weitere Wände · zum Anzeigen auswählen';display:block;margin:7px 0}
+.roomsview #floorRefs button{margin:3px}
+@media(max-width:1000px){
+ .roomsview #wallLocator:not(:empty){display:flex;align-items:center;gap:10px;background:#eef6fa;color:#075580;border-radius:7px;margin-top:8px;padding:4px 12px}
+ .roomsview #wallLocator svg{width:120px;height:82px;flex-shrink:0}
+ .roomsview #wallLocator strong{overflow-wrap:anywhere}
+}
+
+.room-link{display:inline-flex;align-items:center;min-height:44px;padding:0 12px;margin:3px 5px 3px 0;background:#eaf4fa;border-radius:7px;overflow-wrap:anywhere}
+.roomsview .room-layout.no-list{grid-template-columns:minmax(0,1fr)}
+.roomsview .no-list>aside{display:none}
+.roomsview details.room-invalid{background:#fff4ef;border-color:#bd6448}
+.roomsview details.room-invalid summary,.roomsview .room-math.floor-msg{color:#943319}
+.roomsview .room-tabs{gap:5px}
+.roomsview .room-tabs button{padding:6px 4px;white-space:nowrap}
+.roomsview .room-obj-card{margin:14px 0;padding:10px;border:1px solid #bdced6;border-radius:8px}
+.roomsview .room-obj-card label{display:block;margin:7px 0;min-width:0}
+.roomsview .room-obj-card :is(input,select){width:100%;min-width:0}
+.roomsview .room-obj-card .room-row{justify-content:space-between}
+.roomsview .obj-active{border-color:#64498b;background:#f6f4fa}
+.roomsview #objectKey:not(:empty){font-weight:600;color:#64498b;overflow-wrap:anywhere;margin-top:10px}
+.roomsview .balance div{margin:7px 0}
+
+.roomsview #floorBoard.object-mode [data-object-id]{touch-action:none;cursor:grab}
+.roomsview #floorBoard.object-mode [data-object-id]:active{cursor:grabbing}
+.roomsview .room-obj-card .room-row{gap:6px}
+.roomsview .room-obj-card.obj-active{box-shadow:inset 4px 0 #64498b}
+.roomsview .room-obj-card [hidden]{display:none}
+.roomsview details.room-obj-card{padding-inline:13px}
+.roomsview .room-obj-card .room-fields{margin:0}
+.roomsview .room-obj-card .room-row button{width:100%}
+.roomsview [data-room-action="reopen"]{color:#8a3918}
+
+.roomsview #floorBoard.object-mode{touch-action:none}
+@media(max-width:1000px) and (min-width:700px){
+ .roomsview .room-obj-card[open] .room-row{display:grid;grid-template-columns:repeat(3,1fr)}
+}
